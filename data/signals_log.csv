@@ -1,1 +1,6 @@
 timestamp_utc,symbol,timeframe,side,score,price,stop_loss,target,rr_ratio,reason,status,exit_price,closed_at_utc
+2026-12-03T07:51:36.941308+00:00,AXISBANK.NS,20m,BUY,9/14,1410.70,1405.81,1420.49,2.00,Daily Trend UP + 20m EMA Stack Bull + RSI (42) + Above VWAP + ADX (28),OPEN,,
+2026-12-03T07:51:36.941308+00:00,BTC-USD,20m,SELL,11/14,56154.21,56918.55,54625.53,2.00,Daily Trend DOWN + 20m EMA Stack Bear + Strong Vol (2.5x) + MACD Bearish + Below VWAP + ADX (71),OPEN,,
+2026-12-03T07:51:36.941308+00:00,BTC-USD,1h,SELL,11/14,56925.65,57695.76,55385.42,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (7.9x) + MACD Bearish + Below VWAP + ADX (27),OPEN,,
+2026-12-03T07:51:36.941308+00:00,ETH-USD,20m,SELL,11/14,1575.28,1596.46,1532.91,2.00,Daily Trend DOWN + 20m EMA Stack Bear + Strong Vol (2.7x) + MACD Bearish + Below VWAP + ADX (63),OPEN,,
+2026-12-03T07:51:36.941308+00:00,ETH-USD,1h,SELL,11/14,1592.61,1617.17,1543.49,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (9.4x) + MACD Bearish + Below VWAP + ADX (29),OPEN,,
