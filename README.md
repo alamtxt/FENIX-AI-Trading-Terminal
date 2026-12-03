@@ -1,9 +1,11 @@
-# Market Signal Bot Ultra (GitHub Actions + Telegram)
+# FENIX – Angel One SmartAPI Multi-Timeframe Signal Bot (5m, 20m, 1h)
 
-Rule-based multi-timeframe signal scanner and exit alert monitor running on GitHub Actions with Telegram notifications, cooldown state, and CSV logging.
+Scans NSE stocks via Angel One SmartAPI (with yfinance fallback) across **5m**, **20m**, and **1h** timeframes aligned with the **1D** trend, sending entry and target/stop-loss exit alerts to Telegram.
 
-## Setup
-1. Create a Telegram bot via `@BotFather` and copy `TELEGRAM_BOT_TOKEN`.
-2. Get your `TELEGRAM_CHAT_ID` using `getUpdates`.
-3. Add `TELEGRAM_BOT_TOKEN` and `TELEGRAM_CHAT_ID` under GitHub Repository Secrets (`Settings -> Secrets and variables -> Actions`).
-4. Enable workflow write permissions (`contents: write`) so `data/signal_state.json` and `data/signals_log.csv` persist between runs.
+## Required GitHub Secrets
+- `TELEGRAM_BOT_TOKEN`
+- `TELEGRAM_CHAT_ID`
+- `SMARTAPI_API_KEY`
+- `SMARTAPI_CLIENT_ID`
+- `SMARTAPI_MPIN`
+- `SMARTAPI_TOTP_SECRET`
