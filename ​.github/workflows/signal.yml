@@ -1,8 +1,7 @@
-name: Market Signal Bot Ultra
+name: FENIX Multi-TF Signal Bot
 
 on:
   schedule:
-    # Every 5 minutes for 5m / 20m / 1h monitoring
     - cron: "*/5 * * * *"
   workflow_dispatch:
 
@@ -10,7 +9,7 @@ permissions:
   contents: write
 
 jobs:
-  run-signal-check:
+  signal-check:
     runs-on: ubuntu-latest
     timeout-minutes: 10
 
@@ -32,6 +31,7 @@ jobs:
         env:
           TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
           TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          ANGEL_API_KEY: ${{ secrets.ANGEL_API_KEY }}
           SMARTAPI_API_KEY: ${{ secrets.SMARTAPI_API_KEY }}
           SMARTAPI_CLIENT_ID: ${{ secrets.SMARTAPI_CLIENT_ID }}
           SMARTAPI_MPIN: ${{ secrets.SMARTAPI_MPIN }}
@@ -44,8 +44,6 @@ jobs:
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git add data/signal_state.json data/signals_log.csv 2>/dev/null || true
           if ! git diff --staged --quiet; then
-            git commit -m "chore: update SmartAPI signal state and exit tracking [skip ci]"
+            git commit -m "chore: update SmartAPI signal state and logs [ashfak arya]"
             git push
-          else
-            echo "No changes to commit"
           fi
