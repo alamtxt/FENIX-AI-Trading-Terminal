@@ -15,3 +15,8 @@ timestamp_utc,symbol,timeframe,side,score,price,stop_loss,target,rr_ratio,reason
 2026-12-05T03:50:11.442561+00:00,BTC-USD,20m,SELL,10/14,44070.99,45199.34,41814.29,2.00,Daily Trend DOWN + 20m EMA Stack Bear + RSI (46) + Vol (1.2x) + Below VWAP + ADX (57),OPEN,,
 2026-12-05T03:50:11.442561+00:00,BTC-USD,1h,SELL,11/14,43949.77,46085.63,39678.05,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (7.4x) + MACD Bearish + Below VWAP + ADX (41),OPEN,,
 2026-12-05T03:50:11.442561+00:00,ETH-USD,1h,SELL,11/14,1385.57,1443.23,1270.26,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (4.6x) + MACD Bearish + Below VWAP + ADX (36),OPEN,,
+2026-12-05T12:41:38.753289+00:00,BTC-USD,5m,SELL,11/14,42464.77,42972.70,41448.91,2.00,Daily Trend DOWN + 5m EMA Stack Bear + Strong Vol (3.2x) + MACD Bearish + Below VWAP + ADX (44),OPEN,,
+2026-12-05T12:41:38.753289+00:00,BTC-USD,1h,SELL,9/14,43423.16,45648.98,38971.52,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (7.4x) + Below VWAP + ADX (81),OPEN,,
+2026-12-05T12:41:38.753289+00:00,ETH-USD,5m,SELL,11/14,1332.11,1348.11,1300.11,2.00,Daily Trend DOWN + 5m EMA Stack Bear + Strong Vol (3.1x) + MACD Bearish + Below VWAP + ADX (53),OPEN,,
+2026-12-05T12:41:38.753289+00:00,ETH-USD,20m,SELL,11/14,1328.13,1357.36,1269.66,2.00,Daily Trend DOWN + 20m EMA Stack Bear + Vol (1.3x) + MACD Bearish + Below VWAP + ADX (29) + BOS Down,OPEN,,
+2026-12-05T12:41:38.753289+00:00,ETH-USD,1h,SELL,9/14,1376.97,1435.65,1259.61,2.00,Daily Trend DOWN + 1h EMA Stack Bear + Strong Vol (4.8x) + Below VWAP + ADX (79),OPEN,,
