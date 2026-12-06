@@ -1,40 +1,35 @@
+
 import csv
 import json
 import logging
-import sys
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from zoneinfo import ZoneInfo
 
-from src.strategy import evaluate_multi_tf_signals, get_latest_price_and_range
+from src.strategy import evaluate_multi_tf_signals
 from src.telegram_alert import send_telegram_message
 
-# ---------- Config ----------
-WATCHLIST = [
-    # Large-cap NSE (SmartAPI)
-    "RELIANCE.NS",
-    "TCS.NS",
-    "INFY.NS",
-    "HDFCBANK.NS",
-    "ICICIBANK.NS",
-    "SBIN.NS",
-    "BHARTIARTL.NS",
-    "LT.NS",
-    "ITC.NS",
-    "AXISBANK.NS",
-    # Crypto fallback (24x7)
-    "BTC-USD",
-    "ETH-USD",
-]
+
+# =========================================================
+# FENIX PAPER RESEARCH SCANNER
+# =========================================================
+
+BASE_DIR = Path(__file__).resolve().parent
+DATA_DIR = BASE_DIR / "data"
+
+DATA_DIR.mkdir(parents=True, exist_ok=True)
+
+CSV_FILE = DATA_DIR / "signals_log.csv"
+STATE_FILE = DATA_DIR / "signal_state.json"
+
+IST = timezone(timedelta(hours=5, minutes=30))
+UTC = timezone.utc
 
 TIMEFRAMES = ["5m", "20m", "1h"]
 
-STATE_FILE = Path("data/signal_state.json")
-LOG_FILE = Path("data/signals_log.csv")
-COOLDOWN_HOURS = 3
-IST = ZoneInfo("Asia/Kolkata")
+COOLDOWN_HOURS = 2
 
-FIELDNAMES = [
+CSV_FIELDS = [
     "timestamp_utc",
     "symbol",
     "timeframe",
@@ -50,205 +45,470 @@ FIELDNAMES = [
     "closed_at_utc",
 ]
 
+WATCHLIST = [
+    "RELIANCE.NS",
+    "HDFCBANK.NS",
+    "ICICIBANK.NS",
+    "SBIN.NS",
+    "AXISBANK.NS",
+    "KOTAKBANK.NS",
+    "INFY.NS",
+    "TCS.NS",
+    "WIPRO.NS",
+    "HCLTECH.NS",
+    "LT.NS",
+    "ITC.NS",
+    "TATAMOTORS.NS",
+    "TATASTEEL.NS",
+    "BHARTIARTL.NS",
+    "MARUTI.NS",
+    "SUNPHARMA.NS",
+    "NTPC.NS",
+    "POWERGRID.NS",
+    "ONGC.NS",
+]
+
 logging.basicConfig(
     level=logging.INFO,
-    format="%(asctime)s | %(levelname)-7s | %(message)s",
-    datefmt="%H:%M:%S",
-    handlers=[logging.StreamHandler(sys.stdout)],
+    format="%(asctime)s | %(levelname)s | %(message)s",
 )
-logger = logging.getLogger("fenix")
+
+logger = logging.getLogger("FENIX")
 
 
-def _is_market_open(symbol: str, now_ist: datetime) -> bool:
-    """NSE cash market hours (Mon-Fri 09:15-15:30 IST). Crypto always open."""
-    if symbol.endswith(".NS") or symbol.startswith("^NSE"):
-        if now_ist.weekday() >= 5:
-            return False
-        mins = now_ist.hour * 60 + now_ist.minute
-        return (9 * 60 + 15) <= mins <= (15 * 60 + 30)
-    return True
+# =========================================================
+# FILE HELPERS
+# =========================================================
 
-
-def _load_json(file: Path) -> dict:
-    if not file.exists():
-        return {}
-    try:
-        return json.loads(file.read_text(encoding="utf-8"))
-    except Exception:
-        return {}
-
-
-def _save_json(file: Path, data: dict) -> None:
-    file.parent.mkdir(parents=True, exist_ok=True)
-    file.write_text(json.dumps(data, indent=2), encoding="utf-8")
-
-
-def _read_csv() -> list[dict]:
-    if not LOG_FILE.exists():
+def read_csv():
+    if not CSV_FILE.exists():
         return []
-    with LOG_FILE.open("r", newline="", encoding="utf-8") as f:
-        return list(csv.DictReader(f))
+
+    try:
+        with CSV_FILE.open(
+            "r",
+            newline="",
+            encoding="utf-8"
+        ) as file:
+            return list(csv.DictReader(file))
+
+    except Exception as exc:
+        logger.exception("CSV read failed: %s", exc)
+        return []
 
 
-def _write_csv(rows: list[dict]) -> None:
-    LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-    with LOG_FILE.open("w", newline="", encoding="utf-8") as f:
-        writer = csv.DictWriter(f, fieldnames=FIELDNAMES)
-        writer.writeheader()
-        for r in rows:
-            writer.writerow({k: r.get(k, "") for k in FIELDNAMES})
+def write_csv(rows):
+    temp_file = CSV_FILE.with_suffix(".tmp")
+
+    try:
+        with temp_file.open(
+            "w",
+            newline="",
+            encoding="utf-8"
+        ) as file:
+
+            writer = csv.DictWriter(
+                file,
+                fieldnames=CSV_FIELDS
+            )
+
+            writer.writeheader()
+
+            for row in rows:
+                writer.writerow({
+                    field: row.get(field, "")
+                    for field in CSV_FIELDS
+                })
+
+        os.replace(temp_file, CSV_FILE)
+
+    except Exception:
+        logger.exception("CSV write failed")
+        raise
 
 
-def check_open_positions(rows: list[dict], now_str: str) -> bool:
-    """Checks active trades for TP/SL hits and sends Telegram Exit Alerts."""
+def load_state():
+    if not STATE_FILE.exists():
+        return {}
+
+    try:
+        with STATE_FILE.open(
+            "r",
+            encoding="utf-8"
+        ) as file:
+            data = json.load(file)
+
+        return data if isinstance(data, dict) else {}
+
+    except Exception as exc:
+        logger.warning("State file read failed: %s", exc)
+        return {}
+
+
+def save_state(state):
+    temp_file = STATE_FILE.with_suffix(".tmp")
+
+    with temp_file.open(
+        "w",
+        encoding="utf-8"
+    ) as file:
+        json.dump(state, file, indent=2)
+
+    os.replace(temp_file, STATE_FILE)
+
+
+# =========================================================
+# MARKET SESSION CHECK
+# =========================================================
+
+def is_market_open(symbol, now_ist):
+    if not symbol.endswith(".NS"):
+        return False
+
+    if now_ist.weekday() >= 5:
+        return False
+
+    market_start = now_ist.replace(
+        hour=9,
+        minute=15,
+        second=0,
+        microsecond=0
+    )
+
+    market_end = now_ist.replace(
+        hour=15,
+        minute=30,
+        second=0,
+        microsecond=0
+    )
+
+    return market_start <= now_ist <= market_end
+
+
+# =========================================================
+# PRICE VALIDATION
+# =========================================================
+
+def valid_price(value):
+    try:
+        number = float(value)
+        return number > 0
+    except (TypeError, ValueError):
+        return False
+
+
+# =========================================================
+# EXIT CHECK
+# =========================================================
+
+def check_open_positions(rows, now_utc):
     updated = False
-    for r in rows:
-        if r.get("status") != "OPEN":
+
+    for row in rows:
+
+        if row.get("status") != "OPEN":
             continue
 
-        sym = r["symbol"]
-        tf = r.get("timeframe", "1h")
-        side = r["side"]
-        entry = float(r["price"])
-        sl = float(r["stop_loss"])
-        tp = float(r["target"])
+        symbol = row.get("symbol", "")
+        side = row.get("side", "").upper()
 
-        price_data = get_latest_price_and_range(sym)
-        if price_data is None:
-            logger.warning("Could not fetch price range for open position %s", sym)
+        try:
+            entry = float(row["price"])
+            sl = float(row["stop_loss"])
+            tp = float(row["target"])
+        except (KeyError, TypeError, ValueError):
+            logger.warning(
+                "Invalid position record: %s",
+                symbol
+            )
             continue
 
-        ltp, high_p, low_p = price_data
+        if entry <= 0 or sl <= 0 or tp <= 0:
+            continue
+
+        try:
+            from src.strategy import get_latest_price_and_range
+
+            latest = get_latest_price_and_range(symbol)
+
+            if latest is None:
+                continue
+
+            last_price, high_price, low_price = latest
+
+            if not all(
+                valid_price(x)
+                for x in [last_price, high_price, low_price]
+            ):
+                continue
+
+        except Exception as exc:
+            logger.warning(
+                "Exit price fetch failed %s: %s",
+                symbol,
+                exc
+            )
+            continue
+
         status = None
-        exit_price = ltp
+        exit_price = None
+
+        # Conservative same-candle rule:
+        # Stop loss gets priority if both levels are touched.
 
         if side == "BUY":
-            if high_p >= tp:
-                status = "TARGET HIT 🎯"
-                exit_price = tp
-            elif low_p <= sl:
+
+            if low_price <= sl:
                 status = "STOP LOSS HIT 🛑"
                 exit_price = sl
+
+            elif high_price >= tp:
+                status = "TARGET HIT 🎯"
+                exit_price = tp
+
         elif side == "SELL":
-            if low_p <= tp:
-                status = "TARGET HIT 🎯"
-                exit_price = tp
-            elif high_p >= sl:
+
+            if high_price >= sl:
                 status = "STOP LOSS HIT 🛑"
                 exit_price = sl
 
-        if status:
-            r["status"] = status
-            r["exit_price"] = f"{exit_price:.2f}"
-            r["closed_at_utc"] = now_str
-            updated = True
+            elif low_price <= tp:
+                status = "TARGET HIT 🎯"
+                exit_price = tp
 
-            pnl_pct = (
-                ((exit_price - entry) / entry * 100)
-                if side == "BUY"
-                else ((entry - exit_price) / entry * 100)
-            )
-            emoji = "🟢 PROFIT" if pnl_pct > 0 else "🔴 LOSS"
+        if status is None:
+            continue
 
-            msg = (
-                f"<b>📢 EXIT ALERT ▸ {sym} ({tf})</b>\n\n"
-                f"<b>Result:</b> {status}\n"
-                f"<b>Side:</b> {side}\n"
-                f"<b>Entry Price:</b> {entry:.2f}\n"
-                f"<b>Exit Price:</b> {exit_price:.2f}\n"
-                f"<b>PnL:</b> {emoji} {pnl_pct:+.2f}%\n\n"
-                f"⏰ <i>Time: {now_str}</i>"
-            )
-            send_telegram_message(msg)
-            logger.info("Exit alert sent for %s (%s) → %s (%.2f%%)", sym, tf, status, pnl_pct)
+        if side == "BUY":
+            pnl_pct = ((exit_price - entry) / entry) * 100
+        else:
+            pnl_pct = ((entry - exit_price) / entry) * 100
+
+        closed_at = now_utc.isoformat()
+
+        row["status"] = status
+        row["exit_price"] = f"{exit_price:.2f}"
+        row["closed_at_utc"] = closed_at
+
+        updated = True
+
+        emoji = "🟢" if pnl_pct > 0 else "🔴"
+
+        message = (
+            f"<b>FENIX PAPER EXIT REPORT</b>\n\n"
+            f"<b>Symbol:</b> {symbol}\n"
+            f"<b>Timeframe:</b> {row.get('timeframe', '')}\n"
+            f"<b>Side:</b> {side}\n"
+            f"<b>Result:</b> {status}\n"
+            f"<b>Entry:</b> {entry:.2f}\n"
+            f"<b>Exit:</b> {exit_price:.2f}\n"
+            f"<b>Price movement:</b> {emoji} {pnl_pct:+.2f}%\n\n"
+            f"<i>Paper research result only. "
+            f"Excludes fees and slippage.</i>"
+        )
+
+        send_telegram_message(message)
+
+        logger.info(
+            "Position closed: %s %s %s",
+            symbol,
+            side,
+            status
+        )
 
     return updated
 
 
-def main() -> None:
-    now_utc = datetime.now(timezone.utc)
+# =========================================================
+# SIGNAL COOLDOWN
+# =========================================================
+
+def in_cooldown(state, key, now_utc):
+    last_time = state.get(key)
+
+    if not last_time:
+        return False
+
+    try:
+        last_dt = datetime.fromisoformat(
+            last_time.replace("Z", "+00:00")
+        )
+
+        if last_dt.tzinfo is None:
+            last_dt = last_dt.replace(tzinfo=UTC)
+
+        return (
+            now_utc - last_dt
+        ) < timedelta(hours=COOLDOWN_HOURS)
+
+    except (ValueError, TypeError):
+        return False
+
+
+# =========================================================
+# SIGNAL MESSAGE
+# =========================================================
+
+def format_signal_message(sig, now_utc):
+    side = str(sig.side).upper()
+
+    if side == "BUY":
+        emoji = "🟢"
+    else:
+        emoji = "🔴"
+
+    return (
+        f"<b>FENIX PAPER RESEARCH SIGNAL</b>\n\n"
+        f"<b>Symbol:</b> {sig.symbol}\n"
+        f"<b>Timeframe:</b> {sig.timeframe}\n"
+        f"<b>Direction:</b> {emoji} {side}\n"
+        f"<b>Confluence score:</b> "
+        f"{sig.score}/{sig.max_score}\n\n"
+        f"<b>Reference price:</b> {sig.price:.2f}\n"
+        f"<b>Research stop:</b> {sig.stop_loss:.2f}\n"
+        f"<b>Research target:</b> {sig.target:.2f}\n"
+        f"<b>Reward/risk:</b> 1:{sig.rr_ratio:.2f}\n\n"
+        f"<b>Reasons:</b>\n{sig.reason}\n\n"
+        f"<b>Time UTC:</b> "
+        f"{now_utc.strftime('%Y-%m-%d %H:%M:%S')}\n\n"
+        f"<i>Educational paper research only. "
+        f"Score is not a probability or guaranteed outcome.</i>"
+    )
+
+
+# =========================================================
+# MAIN SCANNER
+# =========================================================
+
+def main():
+
+    now_utc = datetime.now(UTC)
     now_ist = now_utc.astimezone(IST)
-    now_str = now_utc.strftime("%Y-%m-%d %H:%M UTC")
 
-    logger.info("=== FENIX SmartAPI Multi-TF (5m/20m/1h) @ %s (IST %s) ===", now_str, now_ist.strftime("%H:%M"))
+    logger.info(
+        "FENIX scanner started | IST %s",
+        now_ist.strftime("%Y-%m-%d %H:%M")
+    )
 
-    rows = _read_csv()
-    state = _load_json(STATE_FILE)
+    rows = read_csv()
+    state = load_state()
 
-    log_changed = check_open_positions(rows, now_str)
-    state_changed = False
+    # First update already-open paper records.
+    log_changed = check_open_positions(
+        rows,
+        now_utc
+    )
+
     signals_sent = 0
 
-    for sym in WATCHLIST:
-        if not _is_market_open(sym, now_ist):
-            logger.info("%s → market closed, skip", sym)
+    for symbol in WATCHLIST:
+
+        if not is_market_open(symbol, now_ist):
+            logger.info(
+                "%s: market closed or outside session",
+                symbol
+            )
             continue
 
-        sigs = evaluate_multi_tf_signals(sym, TIMEFRAMES)
-        for sig in sigs:
-            cooldown_key = f"{sig.symbol}:{sig.timeframe}:{sig.side}"
-            last_time = state.get(cooldown_key)
-
-            if last_time:
-                try:
-                    last_dt = datetime.fromisoformat(last_time)
-                    if now_utc - last_dt < timedelta(hours=COOLDOWN_HOURS):
-                        logger.info("%s (%s) %s in cooldown", sig.symbol, sig.timeframe, sig.side)
-                        continue
-                except Exception:
-                    pass
-
-            emoji_side = "🟢 BUY" if sig.side == "BUY" else "🔴 SELL"
-            msg = (
-                f"<b>🔥 SIGNAL ▸ {sig.symbol} [{sig.timeframe}]</b>\n\n"
-                f"<b>Action:</b> {emoji_side}\n"
-                f"<b>Confluence Score:</b> {sig.score}/{sig.max_score}\n"
-                f"<b>Entry Price:</b> {sig.price:.2f}\n"
-                f"<b>Stop Loss:</b> {sig.stop_loss:.2f}\n"
-                f"<b>Target:</b> {sig.target:.2f}\n"
-                f"<b>R:R Ratio:</b> 1:{sig.rr_ratio:.2f}\n\n"
-                f"<b>Key Reasons:</b>\n{sig.reason}\n\n"
-                f"⏰ <i>Time: {now_str}</i>"
+        try:
+            signals = evaluate_multi_tf_signals(
+                symbol,
+                TIMEFRAMES
             )
 
-            ok = send_telegram_message(msg)
-            if ok:
-                signals_sent += 1
+        except Exception as exc:
+            logger.exception(
+                "Signal evaluation failed for %s: %s",
+                symbol,
+                exc
+            )
+            continue
+
+        if not signals:
+            continue
+
+        for sig in signals:
+
+            key = (
+                f"{sig.symbol}:"
+                f"{sig.timeframe}:"
+                f"{sig.side}"
+            )
+
+            if in_cooldown(state, key, now_utc):
                 logger.info(
-                    "SIGNAL SENT → %s [%s] %s score=%d",
-                    sig.symbol, sig.timeframe, sig.side, sig.score,
+                    "%s %s is in cooldown",
+                    sig.symbol,
+                    sig.timeframe
                 )
-                rows.append(
-                    {
-                        "timestamp_utc": now_utc.isoformat(),
-                        "symbol": sig.symbol,
-                        "timeframe": sig.timeframe,
-                        "side": sig.side,
-                        "score": f"{sig.score}/{sig.max_score}",
-                        "price": f"{sig.price:.2f}",
-                        "stop_loss": f"{sig.stop_loss:.2f}",
-                        "target": f"{sig.target:.2f}",
-                        "rr_ratio": f"{sig.rr_ratio:.2f}",
-                        "reason": sig.reason,
-                        "status": "OPEN",
-                        "exit_price": "",
-                        "closed_at_utc": "",
-                    }
+                continue
+
+            # Validate signal values before recording.
+            if not all(
+                valid_price(x)
+                for x in [
+                    sig.price,
+                    sig.stop_loss,
+                    sig.target
+                ]
+            ):
+                logger.warning(
+                    "Invalid signal values: %s",
+                    sig.symbol
                 )
-                state[cooldown_key] = now_utc.isoformat()
-                log_changed = True
-                state_changed = True
-            else:
-                logger.error("Failed to send Telegram for %s [%s]", sig.symbol, sig.timeframe)
+                continue
+
+            message = format_signal_message(
+                sig,
+                now_utc
+            )
+
+            sent = send_telegram_message(message)
+
+            if not sent:
+                logger.warning(
+                    "Telegram send failed for %s",
+                    sig.symbol
+                )
+                continue
+
+            signals_sent += 1
+
+            rows.append({
+                "timestamp_utc": now_utc.isoformat(),
+                "symbol": sig.symbol,
+                "timeframe": sig.timeframe,
+                "side": sig.side,
+                "score": f"{sig.score}/{sig.max_score}",
+                "price": f"{sig.price:.2f}",
+                "stop_loss": f"{sig.stop_loss:.2f}",
+                "target": f"{sig.target:.2f}",
+                "rr_ratio": f"{sig.rr_ratio:.2f}",
+                "reason": sig.reason,
+                "status": "OPEN",
+                "exit_price": "",
+                "closed_at_utc": "",
+            })
+
+            state[key] = now_utc.isoformat()
+            log_changed = True
+
+            logger.info(
+                "Paper signal recorded: %s %s %s",
+                sig.symbol,
+                sig.timeframe,
+                sig.side
+            )
 
     if log_changed:
-        _write_csv(rows)
-        logger.info("CSV log updated")
-    if state_changed:
-        _save_json(STATE_FILE, state)
-        logger.info("State file updated")
+        write_csv(rows)
 
-    logger.info("=== Run finished. Signals sent: %d ===", signals_sent)
+    save_state(state)
+
+    logger.info(
+        "Scanner finished | Paper alerts sent: %d",
+        signals_sent
+    )
 
 
 if __name__ == "__main__":
