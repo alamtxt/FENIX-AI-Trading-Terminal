@@ -1,9 +1,13 @@
+
 from dataclasses import dataclass
 import logging
+
 import pandas as pd
 import yfinance as yf
+
 from src.indicators import add_advanced_indicators
 from src.smartapi_feed import fetch_smartapi_ohlcv
+
 
 logger = logging.getLogger(__name__)
 
@@ -56,8 +60,83 @@ TIMEFRAME_CONFIGS = {
 }
 
 
-def _fetch_yfinance_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFrame | None:
+# =========================================================
+# DATA NORMALIZATION
+# =========================================================
+
+def normalize_ohlcv(df):
+    if df is None or df.empty:
+        return None
+
+    data = df.copy()
+
+    if isinstance(data.columns, pd.MultiIndex):
+        data.columns = data.columns.get_level_values(0)
+
+    rename_map = {
+        "open": "Open",
+        "high": "High",
+        "low": "Low",
+        "close": "Close",
+        "volume": "Volume",
+    }
+
+    data.rename(columns=rename_map, inplace=True)
+
+    required = [
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Volume",
+    ]
+
+    if not set(required).issubset(data.columns):
+        return None
+
+    for col in required:
+        data[col] = pd.to_numeric(
+            data[col],
+            errors="coerce"
+        )
+
+    data = data.dropna(subset=required)
+
+    if data.empty:
+        return None
+
+    data = data[
+        (data["High"] >= data["Low"])
+        & (data["High"] >= data["Open"])
+        & (data["High"] >= data["Close"])
+        & (data["Low"] <= data["Open"])
+        & (data["Low"] <= data["Close"])
+    ]
+
+    data = data[
+        data["Close"] > 0
+    ]
+
+    data = data.sort_index()
+
+    data = data[
+        ~data.index.duplicated(keep="last")
+    ]
+
+    return data if not data.empty else None
+
+
+# =========================================================
+# YAHOO FINANCE FALLBACK
+# =========================================================
+
+def _fetch_yfinance_ohlcv(
+    symbol,
+    interval,
+    period
+):
     try:
+
         df = yf.download(
             symbol,
             interval=interval,
@@ -66,246 +145,473 @@ def _fetch_yfinance_ohlcv(symbol: str, interval: str, period: str) -> pd.DataFra
             auto_adjust=True,
             threads=False,
         )
-        if df is None or df.empty:
-            return None
-        if isinstance(df.columns, pd.MultiIndex):
-            df.columns = df.columns.get_level_values(0)
-        required = {"Open", "High", "Low", "Close", "Volume"}
-        if not required.issubset(set(df.columns)):
-            return None
-        return df
-    except Exception as e:
-        logger.warning("yfinance failed %s (%s %s): %s", symbol, interval, period, e)
+
+        return normalize_ohlcv(df)
+
+    except Exception as exc:
+
+        logger.warning(
+            "Yahoo fetch failed %s %s: %s",
+            symbol,
+            interval,
+            exc
+        )
+
         return None
 
 
-def _fetch_ohlcv(symbol: str, interval: str, period: str, lookback_days: int) -> pd.DataFrame | None:
-    """Tries Angel One SmartAPI first for NSE stocks, then falls back to yfinance."""
-    df_smart = fetch_smartapi_ohlcv(symbol, interval=interval, lookback_days=lookback_days)
-    if df_smart is not None and not df_smart.empty:
-        return df_smart
+# =========================================================
+# SMARTAPI + YAHOO DATA FETCH
+# =========================================================
 
-    yf_interval = "15m" if interval == "20m" else interval
-    return _fetch_yfinance_ohlcv(symbol, interval=yf_interval, period=period)
+def _fetch_ohlcv(
+    symbol,
+    interval,
+    period,
+    lookback_days
+):
+    try:
 
+        smart_df = fetch_smartapi_ohlcv(
+            symbol,
+            interval=interval,
+            lookback_days=lookback_days
+        )
 
-def get_latest_price_and_range(symbol: str) -> tuple[float, float, float] | None:
-    """Returns (LTP, High, Low) from latest 5m candle using SmartAPI first."""
-    df = _fetch_ohlcv(symbol, interval="5m", period="1d", lookback_days=2)
-    if df is None or df.empty:
+        smart_df = normalize_ohlcv(
+            smart_df
+        )
+
+        if smart_df is not None and not smart_df.empty:
+            return smart_df
+
+    except Exception as exc:
+
+        logger.warning(
+            "SmartAPI fetch failed %s: %s",
+            symbol,
+            exc
+        )
+
+    # Yahoo has no native 20-minute interval.
+    # Do not incorrectly label 15-minute candles as 20m.
+    if interval == "20m":
+
+        logger.warning(
+            "%s: Correct 20m data unavailable. "
+            "Skipping this timeframe.",
+            symbol
+        )
+
         return None
-    latest = df.iloc[-1]
-    return float(latest["Close"]), float(latest["High"]), float(latest["Low"])
 
-
-def _get_daily_bias(df_1d: pd.DataFrame) -> str | None:
-    data_1d = add_advanced_indicators(df_1d).dropna()
-    if len(data_1d) < 50:
-        return None
-    last_1d = data_1d.iloc[-1]
-
-    daily_bull = (
-        last_1d["Close"] > last_1d["ema_200"]
-        and last_1d["ema_50"] > last_1d["ema_200"]
-        and last_1d["ema_21"] > last_1d["ema_50"]
+    return _fetch_yfinance_ohlcv(
+        symbol,
+        interval,
+        period
     )
-    daily_bear = (
-        last_1d["Close"] < last_1d["ema_200"]
-        and last_1d["ema_50"] < last_1d["ema_200"]
-        and last_1d["ema_21"] < last_1d["ema_50"]
+
+
+# =========================================================
+# LATEST PRICE
+# =========================================================
+
+def get_latest_price_and_range(symbol):
+
+    df = _fetch_ohlcv(
+        symbol=symbol,
+        interval="5m",
+        period="1d",
+        lookback_days=2
     )
 
-    if daily_bull:
+    if df is None or len(df) < 2:
+        return None
+
+    # Use last completed candle, not potentially
+    # incomplete current candle.
+    candle = df.iloc[-2]
+
+    return (
+        float(candle["Close"]),
+        float(candle["High"]),
+        float(candle["Low"])
+    )
+
+
+# =========================================================
+# DAILY TREND BIAS
+# =========================================================
+
+def _get_daily_bias(df_1d):
+
+    data = normalize_ohlcv(df_1d)
+
+    if data is None:
+        return None
+
+    try:
+        data = add_advanced_indicators(data)
+    except Exception as exc:
+        logger.warning(
+            "Daily indicator calculation failed: %s",
+            exc
+        )
+        return None
+
+    if data is None or len(data) < 200:
+        return None
+
+    required = [
+        "ema_21",
+        "ema_50",
+        "ema_200",
+    ]
+
+    if not set(required).issubset(data.columns):
+        return None
+
+    data = data.dropna(
+        subset=required
+    )
+
+    if len(data) < 2:
+        return None
+
+    last = data.iloc[-2]
+
+    bullish = (
+        last["Close"] > last["ema_200"]
+        and last["ema_50"] > last["ema_200"]
+        and last["ema_21"] > last["ema_50"]
+    )
+
+    bearish = (
+        last["Close"] < last["ema_200"]
+        and last["ema_50"] < last["ema_200"]
+        and last["ema_21"] < last["ema_50"]
+    )
+
+    if bullish:
         return "BULL"
-    if daily_bear:
-        return "BEAR"
-    return None
 
+    if bearish:
+        return "BEAR"
+
+    return "NEUTRAL"
+
+
+# =========================================================
+# INDICATOR VALIDATION
+# =========================================================
+
+def _prepare_indicators(df):
+
+    data = normalize_ohlcv(df)
+
+    if data is None:
+        return None
+
+    try:
+        data = add_advanced_indicators(data)
+    except Exception as exc:
+        logger.warning(
+            "Indicator calculation failed: %s",
+            exc
+        )
+        return None
+
+    required = [
+        "ema_9",
+        "ema_21",
+        "ema_50",
+        "rsi",
+        "adx",
+        "atr",
+        "macd",
+        "macd_signal",
+        "macd_hist",
+        "vwap",
+        "vol_ratio",
+    ]
+
+    if not set(required).issubset(data.columns):
+        logger.error(
+            "Indicator columns missing: %s",
+            set(required) - set(data.columns)
+        )
+        return None
+
+    data = data.dropna(
+        subset=required
+    )
+
+    if len(data) < 2:
+        return None
+
+    return data
+
+
+# =========================================================
+# SIGNAL EVALUATION
+# =========================================================
 
 def evaluate_timeframe_signal(
-    symbol: str,
-    timeframe: str,
-    daily_bias: str,
-) -> TradeSignal | None:
-    """
-    Evaluates a specific timeframe (5m, 20m, or 1h) using closed candle iloc[-2]
-    aligned with the Daily trend bias.
-    """
-    cfg = TIMEFRAME_CONFIGS.get(timeframe)
-    if not cfg:
-        logger.warning("Unsupported timeframe: %s", timeframe)
+    symbol,
+    timeframe,
+    daily_bias=None
+):
+
+    config = TIMEFRAME_CONFIGS.get(
+        timeframe
+    )
+
+    if config is None:
         return None
 
-    MIN_SCORE = 8
-    MAX_SCORE = 14
-
-    df_tf = _fetch_ohlcv(
+    df = _fetch_ohlcv(
         symbol,
-        interval=timeframe,
-        period=cfg["period"],
-        lookback_days=cfg["lookback_days"],
-    )
-    if df_tf is None:
-        return None
-
-    data_tf = add_advanced_indicators(df_tf).dropna()
-    if len(data_tf) < cfg["min_bars"]:
-        return None
-
-    last_bar = data_tf.iloc[-2]
-    prev_bar = data_tf.iloc[-3]
-
-    price = float(last_bar["Close"])
-    atr = float(last_bar["atr"])
-    atr_pct = float(last_bar["atr_pct"])
-    vol_r = float(last_bar["vol_ratio"])
-    rsi = float(last_bar["rsi"])
-    adx = float(last_bar["adx"]) if not pd.isna(last_bar["adx"]) else 0.0
-
-    if atr <= 0 or atr_pct < cfg["min_atr_pct"]:
-        return None
-    if vol_r < cfg["min_vol_ratio"]:
-        return None
-    if adx < cfg["min_adx"]:
-        return None
-
-    tf_bull = (
-        last_bar["ema_9"] > last_bar["ema_21"]
-        and last_bar["ema_21"] > last_bar["ema_50"]
-        and price > last_bar["ema_21"]
-    )
-    tf_bear = (
-        last_bar["ema_9"] < last_bar["ema_21"]
-        and last_bar["ema_21"] < last_bar["ema_50"]
-        and price < last_bar["ema_21"]
+        timeframe,
+        config["period"],
+        config["lookback_days"]
     )
 
-    if daily_bias == "BULL" and not tf_bull:
-        return None
-    if daily_bias == "BEAR" and not tf_bear:
+    if df is None or len(df) < config["min_bars"]:
         return None
 
-    bull = 0
-    bear = 0
-    reasons_bull: list[str] = []
-    reasons_bear: list[str] = []
+    data = _prepare_indicators(df)
 
-    if daily_bias == "BULL":
-        bull += 3
-        reasons_bull.append("Daily Trend UP")
-    elif daily_bias == "BEAR":
-        bear += 3
-        reasons_bear.append("Daily Trend DOWN")
+    if data is None or len(data) < 2:
+        return None
 
-    if tf_bull:
-        bull += 2
-        reasons_bull.append(f"{timeframe} EMA Stack Bull")
-    if tf_bear:
-        bear += 2
-        reasons_bear.append(f"{timeframe} EMA Stack Bear")
+    # Only use completed candle.
+    last = data.iloc[-2]
+    previous = data.iloc[-3] if len(data) >= 3 else None
 
-    if daily_bias == "BULL" and 40 <= rsi <= 60:
-        bull += 2
-        reasons_bull.append(f"RSI ({rsi:.0f})")
-    elif daily_bias == "BEAR" and 40 <= rsi <= 60:
-        bear += 2
-        reasons_bear.append(f"RSI ({rsi:.0f})")
+    close = float(last["Close"])
+    atr = float(last["atr"])
+    rsi = float(last["rsi"])
+    adx = float(last["adx"])
+    volume_ratio = float(last["vol_ratio"])
 
-    if vol_r >= 1.8:
-        bull += 2
-        bear += 2
-        reasons_bull.append(f"Strong Vol ({vol_r:.1f}x)")
-        reasons_bear.append(f"Strong Vol ({vol_r:.1f}x)")
-    elif vol_r >= 1.2:
-        bull += 1
-        bear += 1
-        reasons_bull.append(f"Vol ({vol_r:.1f}x)")
-        reasons_bear.append(f"Vol ({vol_r:.1f}x)")
+    if close <= 0 or atr <= 0:
+        return None
 
-    macd_bull = last_bar["macd_hist"] > 0 and last_bar["macd"] > last_bar["macd_signal"]
-    macd_bear = last_bar["macd_hist"] < 0 and last_bar["macd"] < last_bar["macd_signal"]
-    if macd_bull:
-        bull += 2
-        reasons_bull.append("MACD Bullish")
-    if macd_bear:
-        bear += 2
-        reasons_bear.append("MACD Bearish")
+    atr_pct = (atr / close) * 100
 
-    if price > last_bar["vwap"]:
-        bull += 1
-        reasons_bull.append("Above VWAP")
-    else:
-        bear += 1
-        reasons_bear.append("Below VWAP")
+    if atr_pct < config["min_atr_pct"]:
+        return None
 
+    if volume_ratio < config["min_vol_ratio"]:
+        return None
+
+    if adx < config["min_adx"]:
+        return None
+
+    bullish_score = 0
+    bearish_score = 0
+
+    bullish_reasons = []
+    bearish_reasons = []
+
+    # Trend alignment
+    if last["ema_9"] > last["ema_21"]:
+        bullish_score += 1
+        bullish_reasons.append("EMA 9 above EMA 21")
+
+    elif last["ema_9"] < last["ema_21"]:
+        bearish_score += 1
+        bearish_reasons.append("EMA 9 below EMA 21")
+
+    if last["ema_21"] > last["ema_50"]:
+        bullish_score += 1
+        bullish_reasons.append("EMA 21 above EMA 50")
+
+    elif last["ema_21"] < last["ema_50"]:
+        bearish_score += 1
+        bearish_reasons.append("EMA 21 below EMA 50")
+
+    # RSI confirmation
+    if 52 <= rsi <= 70:
+        bullish_score += 1
+        bullish_reasons.append("RSI bullish zone")
+
+    elif 30 <= rsi <= 48:
+        bearish_score += 1
+        bearish_reasons.append("RSI bearish zone")
+
+    # MACD confirmation
+    if (
+        last["macd"] > last["macd_signal"]
+        and last["macd_hist"] > 0
+    ):
+        bullish_score += 1
+        bullish_reasons.append("MACD bullish")
+
+    elif (
+        last["macd"] < last["macd_signal"]
+        and last["macd_hist"] < 0
+    ):
+        bearish_score += 1
+        bearish_reasons.append("MACD bearish")
+
+    # VWAP confirmation
+    if close > last["vwap"]:
+        bullish_score += 1
+        bullish_reasons.append("Price above VWAP")
+
+    elif close < last["vwap"]:
+        bearish_score += 1
+        bearish_reasons.append("Price below VWAP")
+
+    # Candle direction
+    if close > float(last["Open"]):
+        bullish_score += 1
+        bullish_reasons.append("Bullish candle")
+
+    elif close < float(last["Open"]):
+        bearish_score += 1
+        bearish_reasons.append("Bearish candle")
+
+    # ADX strength confirmation
     if adx >= 25:
-        if daily_bias == "BULL":
-            bull += 1
-            reasons_bull.append(f"ADX ({adx:.0f})")
-        if daily_bias == "BEAR":
-            bear += 1
-            reasons_bear.append(f"ADX ({adx:.0f})")
+        if bullish_score > bearish_score:
+            bullish_score += 1
+            bullish_reasons.append("Strong trend ADX")
 
-    if price > prev_bar["swing_high"] and daily_bias == "BULL":
-        bull += 1
-        reasons_bull.append("BOS Up")
-    if price < prev_bar["swing_low"] and daily_bias == "BEAR":
-        bear += 1
-        reasons_bear.append("BOS Down")
+        elif bearish_score > bullish_score:
+            bearish_score += 1
+            bearish_reasons.append("Strong trend ADX")
 
-    sl_mult = cfg["sl_mult"]
-    tp_mult = cfg["tp_mult"]
+    # Volume confirmation
+    if volume_ratio >= 1.5:
+        if bullish_score > bearish_score:
+            bullish_score += 1
+            bullish_reasons.append("High volume")
 
-    if daily_bias == "BULL" and bull >= MIN_SCORE and bull >= bear + 2:
+        elif bearish_score > bullish_score:
+            bearish_score += 1
+            bearish_reasons.append("High volume")
+
+    # Daily bias confirmation
+    if daily_bias == "BULL":
+        bullish_score += 1
+        bullish_reasons.append("Daily bullish bias")
+
+    elif daily_bias == "BEAR":
+        bearish_score += 1
+        bearish_reasons.append("Daily bearish bias")
+
+    max_score = 9
+
+    # Require clear score difference.
+    if bullish_score >= 6 and bullish_score > bearish_score:
+
         side = "BUY"
-        score = bull
-        reasons = reasons_bull
-        sl = price - (sl_mult * atr)
-        tp = price + (tp_mult * atr)
-    elif daily_bias == "BEAR" and bear >= MIN_SCORE and bear >= bull + 2:
+        score = bullish_score
+        reasons = bullish_reasons
+
+    elif bearish_score >= 6 and bearish_score > bullish_score:
+
         side = "SELL"
-        score = bear
-        reasons = reasons_bear
-        sl = price + (sl_mult * atr)
-        tp = price - (tp_mult * atr)
+        score = bearish_score
+        reasons = bearish_reasons
+
     else:
         return None
 
-    rr = abs(tp - price) / max(abs(price - sl), 1e-9)
+    sl_distance = atr * config["sl_mult"]
+    tp_distance = atr * config["tp_mult"]
+
+    if side == "BUY":
+
+        stop_loss = close - sl_distance
+        target = close + tp_distance
+
+    else:
+
+        stop_loss = close + sl_distance
+        target = close - tp_distance
+
+    if stop_loss <= 0 or target <= 0:
+        return None
+
+    rr_ratio = tp_distance / sl_distance
+
+    reason_text = "; ".join(reasons)
 
     return TradeSignal(
         symbol=symbol,
         timeframe=timeframe,
         side=side,
         score=score,
-        max_score=MAX_SCORE,
-        price=round(price, 2),
-        stop_loss=round(sl, 2),
-        target=round(tp, 2),
-        rr_ratio=round(rr, 2),
-        reason=" + ".join(reasons),
+        max_score=max_score,
+        price=close,
+        stop_loss=stop_loss,
+        target=target,
+        rr_ratio=rr_ratio,
+        reason=reason_text,
     )
 
 
-def evaluate_multi_tf_signals(symbol: str, timeframes: list[str] | None = None) -> list[TradeSignal]:
-    """Fetches Daily bias once and evaluates 5m, 20m, and 1h signals."""
-    tfs = timeframes or ["5m", "20m", "1h"]
-    df_1d = _fetch_ohlcv(symbol, interval="1d", period="1y", lookback_days=365)
-    if df_1d is None:
-        logger.info("%s: daily data fetch failed", symbol)
-        return []
+# =========================================================
+# MULTI TIMEFRAME SCANNER
+# =========================================================
 
-    daily_bias = _get_daily_bias(df_1d)
-    if not daily_bias:
-        logger.info("%s: no strong daily trend — skip", symbol)
-        return []
+def evaluate_multi_tf_signals(
+    symbol,
+    timeframes=None
+):
 
-    signals: list[TradeSignal] = []
-    for tf in tfs:
+    if timeframes is None:
+        timeframes = ["5m", "20m", "1h"]
+
+    signals = []
+
+    daily_bias = None
+
+    # Daily data for trend context.
+    try:
+
+        daily_df = _fetch_ohlcv(
+            symbol,
+            interval="1d",
+            period="1y",
+            lookback_days=365
+        )
+
+        if daily_df is not None:
+            daily_bias = _get_daily_bias(
+                daily_df
+            )
+
+    except Exception as exc:
+
+        logger.warning(
+            "Daily bias unavailable for %s: %s",
+            symbol,
+            exc
+        )
+
+    for timeframe in timeframes:
+
         try:
-            sig = evaluate_timeframe_signal(symbol, tf, daily_bias)
-            if sig:
-                signals.append(sig)
-        except Exception as e:
-            logger.exception("Error evaluating %s on %s: %s", symbol, tf, e)
+
+            signal = evaluate_timeframe_signal(
+                symbol=symbol,
+                timeframe=timeframe,
+                daily_bias=daily_bias
+            )
+
+            if signal is not None:
+                signals.append(signal)
+
+        except Exception as exc:
+
+            logger.exception(
+                "Timeframe evaluation failed: %s %s",
+                symbol,
+                timeframe
+            )
+
     return signals
