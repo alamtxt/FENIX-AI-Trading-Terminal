@@ -8,35 +8,49 @@ logger = logging.getLogger(__name__)
 
 
 def send_telegram_message(message):
-    token = os.environ.get("TELEGRAM_BOT_TOKEN")
-    chat_id = os.environ.get("TELEGRAM_CHAT_ID")
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    chat_id = os.environ.get("TELEGRAM_CHAT_ID", "").strip()
 
     if not token or not chat_id:
-        logger.error("Telegram secrets are missing")
+        logger.error("Telegram credentials are missing")
         return False
 
     url = f"https://api.telegram.org/bot{token}/sendMessage"
 
+    payload = {
+        "chat_id": chat_id,
+        "text": str(message),
+        "parse_mode": "HTML",
+        "disable_web_page_preview": True
+    }
+
     try:
         response = requests.post(
             url,
-            json={
-                "chat_id": chat_id,
-                "text": message,
-                "parse_mode": "HTML",
-                "disable_web_page_preview": True
-            },
-            timeout=20
+            json=payload,
+            timeout=(10, 25)
         )
 
-        if response.status_code != 200:
-            logger.error("Telegram error: %s", response.text)
+        response.raise_for_status()
+
+        try:
+            result = response.json()
+        except ValueError:
+            logger.error("Telegram returned invalid JSON")
             return False
 
-        return bool(response.json().get("ok"))
+        if not isinstance(result, dict) or not result.get("ok"):
+            logger.error(
+                "Telegram rejected message: %s",
+                result
+            )
+            return False
 
-    except requests.RequestException:
-        logger.exception("Telegram request failed")
+        logger.info("Telegram message delivered successfully")
+        return True
+
+    except requests.RequestException as exc:
+        logger.error("Telegram delivery failed: %s", exc)
         return False
 
 
@@ -63,7 +77,8 @@ def format_signal(signal):
         f"<b>Target reference:</b> {signal['target_reference']}\n"
         f"<b>R:R:</b> {signal['rr_ratio']}\n\n"
         f"<b>Confirmations:</b>\n{reasons}\n\n"
-        "<i>Research only. Not a guaranteed prediction or order instruction.</i>"
+        "<i>Paper research only. Not a guaranteed prediction "
+        "or order instruction.</i>"
     )
 
 
