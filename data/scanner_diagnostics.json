@@ -1,0 +1,18 @@
+{
+  "status": "FAILED",
+  "stocks_in_watchlist": 0,
+  "stocks_scanned": 0,
+  "stocks_skipped_market_closed": 0,
+  "evaluation_errors": 0,
+  "empty_signal_results": 0,
+  "signals_generated": 0,
+  "signals_rejected": 0,
+  "cooldown_skipped": 0,
+  "telegram_failed": 0,
+  "telegram_sent": 0,
+  "positions_closed": 0,
+  "errors": [
+    "NIFTY 200 unavailable: official download failed and no valid cache exists. Scanner cannot continue."
+  ],
+  "updated_at_utc": "2026-12-15T10:24:32.788509+00:00"
+}
