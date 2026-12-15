@@ -1,3 +1,4 @@
+
 import numpy as np
 import pandas as pd
 
@@ -5,7 +6,7 @@ import pandas as pd
 def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
     required = ["Open", "High", "Low", "Close", "Volume"]
 
-    if df is None or df.empty:
+    if df is None or not isinstance(df, pd.DataFrame) or df.empty:
         raise ValueError("Empty OHLCV data")
 
     if not set(required).issubset(df.columns):
@@ -16,15 +17,37 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
     for col in required:
         out[col] = pd.to_numeric(out[col], errors="coerce")
 
-    if out[required].isna().any().any():
-        raise ValueError("Invalid OHLCV values")
+    values = out[required].to_numpy(dtype=float)
+
+    if not np.isfinite(values).all():
+        raise ValueError("OHLCV contains NaN or infinite values")
+
+    if (out["Close"] <= 0).any():
+        raise ValueError("Close price must be positive")
+
+    if (out["Volume"] < 0).any():
+        raise ValueError("Volume cannot be negative")
+
+    if (out["High"] < out["Low"]).any():
+        raise ValueError("High cannot be below Low")
+
+    if (
+        (out["High"] < out["Open"])
+        | (out["High"] < out["Close"])
+        | (out["Low"] > out["Open"])
+        | (out["Low"] > out["Close"])
+    ).any():
+        raise ValueError("Invalid OHLC candle")
 
     close = out["Close"].astype(float)
     high = out["High"].astype(float)
     low = out["Low"].astype(float)
     volume = out["Volume"].astype(float)
 
+    # ==========================================
     # EMA
+    # ==========================================
+
     for period in (9, 21, 50, 200):
         out[f"ema_{period}"] = close.ewm(
             span=period,
@@ -32,7 +55,10 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
             min_periods=period
         ).mean()
 
-    # True Range
+    # ==========================================
+    # TRUE RANGE AND ATR
+    # ==========================================
+
     previous_close = close.shift(1)
 
     tr = pd.concat(
@@ -44,7 +70,6 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
         axis=1
     ).max(axis=1)
 
-    # ATR - Wilder smoothing
     atr = tr.ewm(
         alpha=1 / 14,
         adjust=False,
@@ -52,9 +77,14 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
     ).mean()
 
     out["atr"] = atr
-    out["atr_pct"] = atr / close.replace(0, np.nan) * 100
+    out["atr_pct"] = (
+        atr / close.replace(0, np.nan)
+    ) * 100
 
-    # RSI - Wilder smoothing
+    # ==========================================
+    # RSI - SAFE WILDER CALCULATION
+    # ==========================================
+
     delta = close.diff()
 
     gain = delta.clip(lower=0)
@@ -74,31 +104,60 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
 
     rs = avg_gain / avg_loss.replace(0, np.nan)
 
-    out["rsi"] = 100 - (100 / (1 + rs))
+    rsi = 100 - (100 / (1 + rs))
 
+    # Continuous upward movement: RSI = 100.
+    rsi = rsi.mask(
+        (avg_loss == 0) & (avg_gain > 0),
+        100.0
+    )
+
+    # Continuous downward movement: RSI = 0.
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss > 0),
+        0.0
+    )
+
+    # No price movement: neutral RSI.
+    rsi = rsi.mask(
+        (avg_gain == 0) & (avg_loss == 0),
+        50.0
+    )
+
+    out["rsi"] = rsi
+
+    # ==========================================
     # MACD
+    # ==========================================
+
     ema12 = close.ewm(
         span=12,
-        adjust=False
+        adjust=False,
+        min_periods=12
     ).mean()
 
     ema26 = close.ewm(
         span=26,
-        adjust=False
+        adjust=False,
+        min_periods=26
     ).mean()
 
     out["macd"] = ema12 - ema26
 
     out["macd_signal"] = out["macd"].ewm(
         span=9,
-        adjust=False
+        adjust=False,
+        min_periods=9
     ).mean()
 
     out["macd_hist"] = (
         out["macd"] - out["macd_signal"]
     )
 
-    # ADX - correct directional movement calculation
+    # ==========================================
+    # ADX AND DIRECTIONAL INDICATORS
+    # ==========================================
+
     up_move = high.diff()
     down_move = -low.diff()
 
@@ -132,16 +191,23 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
         min_periods=14
     ).mean()
 
-    plus_di = 100 * smoothed_plus / atr.replace(0, np.nan)
-    minus_di = 100 * smoothed_minus / atr.replace(0, np.nan)
+    plus_di = (
+        100 * smoothed_plus / atr.replace(0, np.nan)
+    )
+
+    minus_di = (
+        100 * smoothed_minus / atr.replace(0, np.nan)
+    )
+
+    di_sum = (plus_di + minus_di).replace(0, np.nan)
 
     dx = (
-        100 * (plus_di - minus_di).abs()
-        / (plus_di + minus_di).replace(0, np.nan)
+        100 * (plus_di - minus_di).abs() / di_sum
     )
 
     out["plus_di"] = plus_di
     out["minus_di"] = minus_di
+    out["dx"] = dx
 
     out["adx"] = dx.ewm(
         alpha=1 / 14,
@@ -149,34 +215,63 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
         min_periods=14
     ).mean()
 
-    # Rolling VWAP proxy
+    # ==========================================
+    # ROLLING VWAP PROXY
+    # Note: This is not session VWAP.
+    # ==========================================
+
     typical_price = (high + low + close) / 3
 
-    volume_sum = volume.rolling(20).sum().replace(
-        0, np.nan
-    )
+    rolling_volume = volume.rolling(
+        window=20,
+        min_periods=20
+    ).sum()
+
+    rolling_value = (
+        typical_price * volume
+    ).rolling(
+        window=20,
+        min_periods=20
+    ).sum()
 
     out["vwap"] = (
-        (typical_price * volume).rolling(20).sum()
-        / volume_sum
+        rolling_value / rolling_volume.replace(0, np.nan)
     )
 
-    # Volume ratio
-    out["vol_sma"] = volume.rolling(20).mean()
+    # ==========================================
+    # VOLUME RATIO
+    # ==========================================
+
+    out["vol_sma"] = volume.rolling(
+        window=20,
+        min_periods=20
+    ).mean()
 
     out["vol_ratio"] = (
         volume / out["vol_sma"].replace(0, np.nan)
     )
 
-    # Bollinger Bands
-    out["bb_mid"] = close.rolling(20).mean()
+    # ==========================================
+    # BOLLINGER BANDS
+    # ==========================================
 
-    std = close.rolling(20).std()
+    out["bb_mid"] = close.rolling(
+        window=20,
+        min_periods=20
+    ).mean()
+
+    std = close.rolling(
+        window=20,
+        min_periods=20
+    ).std()
 
     out["bb_upper"] = out["bb_mid"] + 2 * std
     out["bb_lower"] = out["bb_mid"] - 2 * std
 
-    # Keltner Channel
+    # ==========================================
+    # KELTNER CHANNEL
+    # ==========================================
+
     out["kc_upper"] = out["bb_mid"] + 1.5 * atr
     out["kc_lower"] = out["bb_mid"] - 1.5 * atr
 
@@ -185,35 +280,54 @@ def add_advanced_indicators(df: pd.DataFrame) -> pd.DataFrame:
         & (out["bb_lower"] > out["kc_lower"])
     )
 
-    # Previous completed swing levels
-    out["swing_high"] = (
-        high.shift(1).rolling(20).max()
-    )
+    # ==========================================
+    # PREVIOUS SWING LEVELS
+    # ==========================================
 
-    out["swing_low"] = (
-        low.shift(1).rolling(20).min()
-    )
+    out["swing_high"] = high.shift(1).rolling(
+        window=20,
+        min_periods=20
+    ).max()
 
-    # Candle information
+    out["swing_low"] = low.shift(1).rolling(
+        window=20,
+        min_periods=20
+    ).min()
+
+    # ==========================================
+    # CANDLE ANALYSIS
+    # ==========================================
+
     candle_range = (high - low).replace(0, np.nan)
 
     out["body_pct"] = (
         (close - out["Open"]).abs()
-        / candle_range * 100
-    )
+        / candle_range
+    ) * 100
 
     out["close_position"] = (
         (close - low) / candle_range
     )
 
-    # Returns and volatility
+    # ==========================================
+    # RETURNS AND VOLATILITY
+    # ==========================================
+
     out["return_pct"] = close.pct_change() * 100
 
-    out["volatility_20"] = (
-        out["return_pct"].rolling(20).std()
+    out["volatility_20"] = out["return_pct"].rolling(
+        window=20,
+        min_periods=20
+    ).std()
+
+    # ==========================================
+    # FINAL CLEANUP
+    # ==========================================
+
+    out.replace(
+        [np.inf, -np.inf],
+        np.nan,
+        inplace=True
     )
 
-    return out.replace(
-        [np.inf, -np.inf],
-        np.nan
-    )
+    return out
