@@ -10,6 +10,8 @@
   "cooldown_skipped": 0,
   "telegram_sent": 0,
   "telegram_failed": 0,
+  "timeframe_summary": {},
+  "stock_details": {},
   "errors": [],
-  "updated_at_utc": "2026-12-15T11:28:20.754150+00:00"
+  "updated_at_utc": "2026-12-15T11:55:38.057975+00:00"
 }
