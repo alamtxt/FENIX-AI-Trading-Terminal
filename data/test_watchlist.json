@@ -2,7 +2,7 @@
 {
   "universe_type": "LIMITED_TEST_WATCHLIST_NOT_OFFICIAL_NIFTY200",
   "source": "Fenix_nifty500-scanner/nifty500.json",
-  "count": 57,
+  "count": 58,
   "symbols": [
     "RELIANCE",
     "TCS",
