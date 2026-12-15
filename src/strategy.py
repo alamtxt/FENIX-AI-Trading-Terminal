@@ -8,6 +8,7 @@ import yfinance as yf
 from src.indicators import add_advanced_indicators
 from src.smartapi_feed import fetch_smartapi_ohlcv
 
+
 logger = logging.getLogger(__name__)
 
 
@@ -60,38 +61,7 @@ TIMEFRAME_CONFIGS = {
 
 
 # =========================================================
-# SYMBOL NORMALIZATION
-# =========================================================
-
-def _normalize_nse_symbol(symbol):
-    clean = str(symbol).strip().upper()
-
-    if not clean:
-        raise ValueError("Empty stock symbol")
-
-    if clean.endswith(".NS") or clean.endswith("-EQ"):
-        return clean
-
-    return clean + ".NS"
-
-
-def _to_yfinance_symbol(symbol):
-    clean = str(symbol).strip().upper()
-
-    if clean.endswith("-EQ"):
-        clean = clean[:-3]
-
-    if clean.endswith(".NS"):
-        return clean
-
-    if not clean:
-        raise ValueError("Empty Yahoo Finance symbol")
-
-    return clean + ".NS"
-
-
-# =========================================================
-# OHLCV NORMALIZATION
+# DATA NORMALIZATION
 # =========================================================
 
 def normalize_ohlcv(df):
@@ -113,13 +83,22 @@ def normalize_ohlcv(df):
 
     data.rename(columns=rename_map, inplace=True)
 
-    required = ["Open", "High", "Low", "Close", "Volume"]
+    required = [
+        "Open",
+        "High",
+        "Low",
+        "Close",
+        "Volume",
+    ]
 
     if not set(required).issubset(data.columns):
         return None
 
     for col in required:
-        data[col] = pd.to_numeric(data[col], errors="coerce")
+        data[col] = pd.to_numeric(
+            data[col],
+            errors="coerce"
+        )
 
     data = data.dropna(subset=required)
 
@@ -134,102 +113,102 @@ def normalize_ohlcv(df):
         & (data["Low"] <= data["Close"])
     ]
 
-    data = data[data["Close"] > 0]
+    data = data[
+        data["Close"] > 0
+    ]
+
     data = data.sort_index()
-    data = data[~data.index.duplicated(keep="last")]
+
+    data = data[
+        ~data.index.duplicated(keep="last")
+    ]
 
     return data if not data.empty else None
 
 
 # =========================================================
-# YAHOO FINANCE
+# YAHOO FINANCE FALLBACK
 # =========================================================
 
-def _fetch_yfinance_ohlcv(symbol, interval, period):
-    yahoo_symbol = _to_yfinance_symbol(symbol)
-
+def _fetch_yfinance_ohlcv(
+    symbol,
+    interval,
+    period
+):
     try:
-        logger.info(
-            "Yahoo request: %s | %s | %s",
-            yahoo_symbol,
-            interval,
-            period,
-        )
 
         df = yf.download(
-            yahoo_symbol,
+            symbol,
             interval=interval,
             period=period,
             progress=False,
             auto_adjust=True,
             threads=False,
-            timeout=20,
         )
 
-        normalized = normalize_ohlcv(df)
+        return normalize_ohlcv(df)
 
-        if normalized is None:
-            logger.warning("Yahoo returned no usable data: %s", yahoo_symbol)
-            return None
+    except Exception as exc:
 
-        logger.info(
-            "Yahoo data received: %s rows=%d",
-            yahoo_symbol,
-            len(normalized),
+        logger.warning(
+            "Yahoo fetch failed %s %s: %s",
+            symbol,
+            interval,
+            exc
         )
 
-        return normalized
-
-    except Exception:
-        logger.exception("Yahoo fetch failed: %s", yahoo_symbol)
         return None
 
 
 # =========================================================
-# SMARTAPI + YAHOO FALLBACK
+# SMARTAPI + YAHOO DATA FETCH
 # =========================================================
 
-def _fetch_ohlcv(symbol, interval, period, lookback_days):
-    smart_symbol = _normalize_nse_symbol(symbol)
-
+def _fetch_ohlcv(
+    symbol,
+    interval,
+    period,
+    lookback_days
+):
     try:
+
         smart_df = fetch_smartapi_ohlcv(
-            smart_symbol,
+            symbol,
             interval=interval,
-            lookback_days=lookback_days,
+            lookback_days=lookback_days
         )
 
-        smart_df = normalize_ohlcv(smart_df)
+        smart_df = normalize_ohlcv(
+            smart_df
+        )
 
-        if smart_df is not None:
-            logger.info(
-                "SmartAPI data received: %s %s rows=%d",
-                smart_symbol,
-                interval,
-                len(smart_df),
-            )
+        if smart_df is not None and not smart_df.empty:
             return smart_df
 
-    except Exception:
-        logger.exception(
-            "SmartAPI fetch failed: %s %s",
-            smart_symbol,
-            interval,
+    except Exception as exc:
+
+        logger.warning(
+            "SmartAPI fetch failed %s: %s",
+            symbol,
+            exc
         )
 
-    # Yahoo has no native 20m interval.
-    # Do not mislabel another interval as 20m.
+    # Yahoo has no native 20-minute interval.
+    # Do not incorrectly label 15-minute candles as 20m.
     if interval == "20m":
+
         logger.warning(
-            "20m data unavailable; skipping: %s",
-            smart_symbol,
+            "%s: Correct 20m data unavailable. "
+            "Skipping this timeframe.",
+            symbol
         )
+
         return None
 
     return _fetch_yfinance_ohlcv(
-        smart_symbol,
+        symbol,
         interval,
-        period,
+        period
     )
 
 
@@ -238,30 +217,34 @@ def _fetch_ohlcv(symbol, interval, period, lookback_days):
 # =========================================================
 
 def get_latest_price_and_range(symbol):
+
     df = _fetch_ohlcv(
         symbol=symbol,
         interval="5m",
         period="1d",
-        lookback_days=2,
+        lookback_days=2
     )
 
     if df is None or len(df) < 2:
         return None
 
+    # Use last completed candle, not potentially
+    # incomplete current candle.
     candle = df.iloc[-2]
 
     return (
         float(candle["Close"]),
         float(candle["High"]),
-        float(candle["Low"]),
+        float(candle["Low"])
     )
 
 
 # =========================================================
-# DAILY TREND
+# DAILY TREND BIAS
 # =========================================================
 
 def _get_daily_bias(df_1d):
+
     data = normalize_ohlcv(df_1d)
 
     if data is None:
@@ -269,44 +252,61 @@ def _get_daily_bias(df_1d):
 
     try:
         data = add_advanced_indicators(data)
-    except Exception:
-        logger.exception("Daily indicator calculation failed")
+    except Exception as exc:
+        logger.warning(
+            "Daily indicator calculation failed: %s",
+            exc
+        )
         return None
 
-    required = ["ema_21", "ema_50", "ema_200"]
+    if data is None or len(data) < 200:
+        return None
+
+    required = [
+        "ema_21",
+        "ema_50",
+        "ema_200",
+    ]
 
     if not set(required).issubset(data.columns):
         return None
 
-    data = data.dropna(subset=required)
+    data = data.dropna(
+        subset=required
+    )
 
     if len(data) < 2:
         return None
 
     last = data.iloc[-2]
 
-    if (
+    bullish = (
         last["Close"] > last["ema_200"]
         and last["ema_50"] > last["ema_200"]
         and last["ema_21"] > last["ema_50"]
-    ):
-        return "BULL"
+    )
 
-    if (
+    bearish = (
         last["Close"] < last["ema_200"]
         and last["ema_50"] < last["ema_200"]
         and last["ema_21"] < last["ema_50"]
-    ):
+    )
+
+    if bullish:
+        return "BULL"
+
+    if bearish:
         return "BEAR"
 
     return "NEUTRAL"
 
 
 # =========================================================
-# INDICATORS
+# INDICATOR VALIDATION
 # =========================================================
 
 def _prepare_indicators(df):
+
     data = normalize_ohlcv(df)
 
     if data is None:
@@ -314,8 +314,11 @@ def _prepare_indicators(df):
 
     try:
         data = add_advanced_indicators(data)
-    except Exception:
-        logger.exception("Indicator calculation failed")
+    except Exception as exc:
+        logger.warning(
+            "Indicator calculation failed: %s",
+            exc
+        )
         return None
 
     required = [
@@ -334,25 +337,34 @@ def _prepare_indicators(df):
 
     if not set(required).issubset(data.columns):
         logger.error(
-            "Missing indicator columns: %s",
-            set(required) - set(data.columns),
+            "Indicator columns missing: %s",
+            set(required) - set(data.columns)
         )
         return None
 
-    data = data.dropna(subset=required)
+    data = data.dropna(
+        subset=required
+    )
 
-    if len(data) < 3:
+    if len(data) < 2:
         return None
 
     return data
 
 
 # =========================================================
-# SINGLE TIMEFRAME EVALUATION
+# SIGNAL EVALUATION
 # =========================================================
 
-def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
-    config = TIMEFRAME_CONFIGS.get(timeframe)
+def evaluate_timeframe_signal(
+    symbol,
+    timeframe,
+    daily_bias=None
+):
+
+    config = TIMEFRAME_CONFIGS.get(
+        timeframe
+    )
 
     if config is None:
         return None
@@ -361,7 +373,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
         symbol,
         timeframe,
         config["period"],
-        config["lookback_days"],
+        config["lookback_days"]
     )
 
     if df is None or len(df) < config["min_bars"]:
@@ -369,11 +381,12 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
 
     data = _prepare_indicators(df)
 
-    if data is None or len(data) < 3:
+    if data is None or len(data) < 2:
         return None
 
-    # Last completed candle only.
+    # Only use completed candle.
     last = data.iloc[-2]
+    previous = data.iloc[-3] if len(data) >= 3 else None
 
     close = float(last["Close"])
     atr = float(last["atr"])
@@ -384,7 +397,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
     if close <= 0 or atr <= 0:
         return None
 
-    atr_pct = atr / close * 100
+    atr_pct = (atr / close) * 100
 
     if atr_pct < config["min_atr_pct"]:
         return None
@@ -401,7 +414,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
     bullish_reasons = []
     bearish_reasons = []
 
-    # EMA trend
+    # Trend alignment
     if last["ema_9"] > last["ema_21"]:
         bullish_score += 1
         bullish_reasons.append("EMA 9 above EMA 21")
@@ -418,7 +431,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
         bearish_score += 1
         bearish_reasons.append("EMA 21 below EMA 50")
 
-    # RSI
+    # RSI confirmation
     if 52 <= rsi <= 70:
         bullish_score += 1
         bullish_reasons.append("RSI bullish zone")
@@ -427,16 +440,22 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
         bearish_score += 1
         bearish_reasons.append("RSI bearish zone")
 
-    # MACD
-    if last["macd"] > last["macd_signal"] and last["macd_hist"] > 0:
+    # MACD confirmation
+    if (
+        last["macd"] > last["macd_signal"]
+        and last["macd_hist"] > 0
+    ):
         bullish_score += 1
         bullish_reasons.append("MACD bullish")
 
-    elif last["macd"] < last["macd_signal"] and last["macd_hist"] < 0:
+    elif (
+        last["macd"] < last["macd_signal"]
+        and last["macd_hist"] < 0
+    ):
         bearish_score += 1
         bearish_reasons.append("MACD bearish")
 
-    # VWAP
+    # VWAP confirmation
     if close > last["vwap"]:
         bullish_score += 1
         bullish_reasons.append("Price above VWAP")
@@ -454,7 +473,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
         bearish_score += 1
         bearish_reasons.append("Bearish candle")
 
-    # ADX strength
+    # ADX strength confirmation
     if adx >= 25:
         if bullish_score > bearish_score:
             bullish_score += 1
@@ -464,7 +483,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
             bearish_score += 1
             bearish_reasons.append("Strong trend ADX")
 
-    # Volume
+    # Volume confirmation
     if volume_ratio >= 1.5:
         if bullish_score > bearish_score:
             bullish_score += 1
@@ -474,7 +493,7 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
             bearish_score += 1
             bearish_reasons.append("High volume")
 
-    # Daily bias
+    # Daily bias confirmation
     if daily_bias == "BULL":
         bullish_score += 1
         bullish_reasons.append("Daily bullish bias")
@@ -485,12 +504,15 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
 
     max_score = 9
 
+    # Require clear score difference.
     if bullish_score >= 6 and bullish_score > bearish_score:
+
         side = "BUY"
         score = bullish_score
         reasons = bullish_reasons
 
     elif bearish_score >= 6 and bearish_score > bullish_score:
+
         side = "SELL"
         score = bearish_score
         reasons = bearish_reasons
@@ -502,17 +524,24 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
     tp_distance = atr * config["tp_mult"]
 
     if side == "BUY":
+
         stop_loss = close - sl_distance
         target = close + tp_distance
+
     else:
+
         stop_loss = close + sl_distance
         target = close - tp_distance
 
     if stop_loss <= 0 or target <= 0:
         return None
 
+    rr_ratio = tp_distance / sl_distance
+
+    reason_text = "; ".join(reasons)
+
     return TradeSignal(
-        symbol=_normalize_nse_symbol(symbol),
+        symbol=symbol,
         timeframe=timeframe,
         side=side,
         score=score,
@@ -520,8 +549,8 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
         price=close,
         stop_loss=stop_loss,
         target=target,
-        rr_ratio=tp_distance / sl_distance,
-        reason="; ".join(reasons),
+        rr_ratio=rr_ratio,
+        reason=reason_text,
     )
 
 
@@ -529,46 +558,60 @@ def evaluate_timeframe_signal(symbol, timeframe, daily_bias=None):
 # MULTI TIMEFRAME SCANNER
 # =========================================================
 
-def evaluate_multi_tf_signals(symbol, timeframes=None):
+def evaluate_multi_tf_signals(
+    symbol,
+    timeframes=None
+):
+
     if timeframes is None:
         timeframes = ["5m", "20m", "1h"]
 
     signals = []
+
     daily_bias = None
 
+    # Daily data for trend context.
     try:
+
         daily_df = _fetch_ohlcv(
             symbol,
             interval="1d",
             period="1y",
-            lookback_days=365,
+            lookback_days=365
         )
 
         if daily_df is not None:
-            daily_bias = _get_daily_bias(daily_df)
+            daily_bias = _get_daily_bias(
+                daily_df
+            )
 
-    except Exception:
-        logger.exception(
-            "Daily trend unavailable: %s",
+    except Exception as exc:
+
+        logger.warning(
+            "Daily bias unavailable for %s: %s",
             symbol,
+            exc
         )
 
     for timeframe in timeframes:
+
         try:
+
             signal = evaluate_timeframe_signal(
                 symbol=symbol,
                 timeframe=timeframe,
-                daily_bias=daily_bias,
+                daily_bias=daily_bias
             )
 
             if signal is not None:
                 signals.append(signal)
 
-        except Exception:
+        except Exception as exc:
+
             logger.exception(
                 "Timeframe evaluation failed: %s %s",
                 symbol,
-                timeframe,
+                timeframe
             )
 
     return signals
