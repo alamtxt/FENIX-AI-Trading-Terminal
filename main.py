@@ -125,14 +125,11 @@ def parse_nifty_csv(content):
     if not symbol_column:
         raise ValueError("Symbol column not found")
 
-    symbols_set = set()
-
-    for row in reader:
-        normalized = normalize_symbol(row.get(symbol_column))
-        if normalized:
-            symbols_set.add(normalized)
-
-    symbols = sorted(symbols_set)
+    symbols = sorted({
+        normalized
+        for row in reader
+        if (normalized := normalize_symbol(row.get(symbol_column)))
+    })
 
     if not 150 <= len(symbols) <= 200:
         raise ValueError(f"Unexpected NIFTY 200 count: {len(symbols)}")
@@ -154,13 +151,11 @@ def load_valid_cache():
 
         age = datetime.now(UTC) - updated
 
-        symbols_set = set()
-        for value in data.get("symbols", []):
-            normalized = normalize_symbol(value)
-            if normalized:
-                symbols_set.add(normalized)
-
-        symbols = sorted(symbols_set)
+        symbols = sorted({
+            normalized
+            for value in data.get("symbols", [])
+            if (normalized := normalize_symbol(value))
+        })
 
         if age < timedelta(0) or age > timedelta(days=CACHE_MAX_AGE_DAYS):
             return None
@@ -193,28 +188,20 @@ def load_test_watchlist():
     if not isinstance(raw_symbols, list):
         raise ValueError("Test watchlist symbols must be a list")
 
-    symbols_set = set()
-
-    for raw_symbol in raw_symbols:
-        normalized = normalize_symbol(raw_symbol)
-        if normalized:
-            symbols_set.add(normalized)
-
-    symbols = sorted(symbols_set)
+    symbols = sorted({
+        normalized
+        for value in raw_symbols
+        if (normalized := normalize_symbol(value))
+    })
 
     if not 1 <= len(symbols) <= 100:
         raise ValueError("Test watchlist must contain 1 to 100 valid symbols")
 
-    declared_count = data.get("count")
-    if declared_count != len(symbols):
-        logger.warning(
-            "Test watchlist count mismatch: declared=%s actual=%d",
-            declared_count, len(symbols)
-        )
+    if data.get("count") != len(symbols):
+        logger.warning("Test watchlist count mismatch")
 
     logger.warning(
-        "LIMITED TEST MODE: using %d symbols. "
-        "This is NOT the official NIFTY 200 list.",
+        "LIMITED TEST MODE: %d symbols; NOT official NIFTY 200",
         len(symbols)
     )
     return symbols
@@ -359,8 +346,8 @@ def validate_signal(sig):
     rr = safe_float(getattr(sig, "rr_ratio", None))
 
     if not all(
-        x is not None and x > 0
-        for x in (price, stop, target, rr)
+        value is not None and value > 0
+        for value in (price, stop, target, rr)
     ):
         return False
 
@@ -431,6 +418,8 @@ def main():
         "cooldown_skipped": 0,
         "telegram_sent": 0,
         "telegram_failed": 0,
+        "timeframe_summary": {},
+        "stock_details": {},
         "errors": []
     }
 
@@ -461,22 +450,43 @@ def main():
 
         for index, symbol in enumerate(watchlist, start=1):
             diagnostics["stocks_scanned"] += 1
+
             logger.info(
                 "[%d/%d] Scanning %s",
                 index, len(watchlist), symbol
             )
 
+            stock_diag = {}
+
             try:
                 signals = evaluate_multi_tf_signals(
-                    symbol, TIMEFRAMES
+                    symbol,
+                    TIMEFRAMES,
+                    diagnostics=stock_diag
                 )
+                diagnostics["stock_details"][symbol] = stock_diag
+
             except Exception as exc:
                 diagnostics["evaluation_errors"] += 1
                 diagnostics["errors"].append(
                     f"{symbol}: {str(exc)[:250]}"
                 )
+                diagnostics["stock_details"][symbol] = {
+                    "symbol": symbol,
+                    "status": "ERROR",
+                    "reason": str(exc)[:300]
+                }
                 logger.exception("Evaluation failed: %s", symbol)
                 continue
+
+            timeframe_results = stock_diag.get("timeframes", {})
+
+            for timeframe, result in timeframe_results.items():
+                status = result.get("status", "UNKNOWN")
+                summary = diagnostics["timeframe_summary"].setdefault(
+                    timeframe, {}
+                )
+                summary[status] = summary.get(status, 0) + 1
 
             if not signals:
                 diagnostics["empty_signal_results"] += 1
@@ -543,6 +553,14 @@ def main():
             diagnostics["signals_rejected"],
             diagnostics["telegram_sent"],
             diagnostics["telegram_failed"]
+        )
+
+        logger.info(
+            "TIMEFRAME DIAGNOSTICS: %s",
+            json.dumps(
+                diagnostics["timeframe_summary"],
+                ensure_ascii=False
+            )
         )
 
         save_diagnostics(diagnostics)
