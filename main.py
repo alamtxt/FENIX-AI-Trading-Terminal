@@ -15,10 +15,6 @@ from src.strategy import evaluate_multi_tf_signals
 from src.telegram_alert import send_telegram_message
 
 
-# =========================================================
-# FENIX PAPER RESEARCH SCANNER
-# =========================================================
-
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -55,10 +51,6 @@ logging.basicConfig(
 logger = logging.getLogger("FENIX")
 
 
-# =========================================================
-# GENERAL HELPERS
-# =========================================================
-
 def safe_float(value, default=None):
     try:
         number = float(value)
@@ -90,17 +82,11 @@ def normalize_symbol(value):
     if not re.fullmatch(r"[A-Z0-9&_-]{1,30}", symbol):
         return None
 
-    if symbol in {
-        "SYMBOL", "TICKER", "COMPANY", "NAME", "SECURITY"
-    }:
+    if symbol in {"SYMBOL", "TICKER", "COMPANY", "NAME", "SECURITY"}:
         return None
 
     return symbol + ".NS"
 
-
-# =========================================================
-# OFFICIAL NIFTY 200 CSV PARSER
-# =========================================================
 
 def parse_nifty_csv(content):
     if isinstance(content, bytes):
@@ -139,21 +125,20 @@ def parse_nifty_csv(content):
     if not symbol_column:
         raise ValueError("Symbol column not found")
 
-    symbols = sorted({
-        symbol
-        for row in reader
-        if (symbol := normalize_symbol(row.get(symbol_column)))
-    })
+    symbols_set = set()
+
+    for row in reader:
+        normalized = normalize_symbol(row.get(symbol_column))
+        if normalized:
+            symbols_set.add(normalized)
+
+    symbols = sorted(symbols_set)
 
     if not 150 <= len(symbols) <= 200:
         raise ValueError(f"Unexpected NIFTY 200 count: {len(symbols)}")
 
     return symbols
 
-
-# =========================================================
-# OFFICIAL CACHE
-# =========================================================
 
 def load_valid_cache():
     if not NIFTY200_CACHE.exists():
@@ -168,11 +153,14 @@ def load_valid_cache():
             updated = updated.replace(tzinfo=UTC)
 
         age = datetime.now(UTC) - updated
-        symbols = sorted({
-            normalize_symbol(x)
-            for x in data.get("symbols", [])
-            if normalize_symbol(x)
-        })
+
+        symbols_set = set()
+        for value in data.get("symbols", []):
+            normalized = normalize_symbol(value)
+            if normalized:
+                symbols_set.add(normalized)
+
+        symbols = sorted(symbols_set)
 
         if age < timedelta(0) or age > timedelta(days=CACHE_MAX_AGE_DAYS):
             return None
@@ -187,10 +175,6 @@ def load_valid_cache():
         logger.exception("Official cache validation failed")
         return None
 
-
-# =========================================================
-# LIMITED TEST WATCHLIST
-# =========================================================
 
 def load_test_watchlist():
     if not TEST_WATCHLIST_FILE.exists():
@@ -209,11 +193,14 @@ def load_test_watchlist():
     if not isinstance(raw_symbols, list):
         raise ValueError("Test watchlist symbols must be a list")
 
-    symbols = sorted({
-        symbol
-        for symbol in raw_symbols
-        if (symbol := normalize_symbol(symbol))
-    })
+    symbols_set = set()
+
+    for raw_symbol in raw_symbols:
+        normalized = normalize_symbol(raw_symbol)
+        if normalized:
+            symbols_set.add(normalized)
+
+    symbols = sorted(symbols_set)
 
     if not 1 <= len(symbols) <= 100:
         raise ValueError("Test watchlist must contain 1 to 100 valid symbols")
@@ -232,10 +219,6 @@ def load_test_watchlist():
     )
     return symbols
 
-
-# =========================================================
-# WATCHLIST LOADER
-# =========================================================
 
 def load_nifty200_watchlist():
     headers = {
@@ -265,28 +248,24 @@ def load_nifty200_watchlist():
         })
 
         logger.info("Official NIFTY 200 loaded: %d stocks", len(symbols))
-        return symbols
+        return symbols, "OFFICIAL"
 
     except Exception:
         logger.exception("Official NIFTY 200 download failed")
 
     cached = load_valid_cache()
     if cached:
-        return cached
+        return cached, "OFFICIAL_CACHE"
 
     test_symbols = load_test_watchlist()
     if test_symbols:
-        return test_symbols
+        return test_symbols, "LIMITED_TEST"
 
     raise RuntimeError(
         "No usable watchlist: official download failed, "
         "no valid cache and no valid test watchlist."
     )
 
-
-# =========================================================
-# CSV HISTORY
-# =========================================================
 
 def read_csv():
     if not CSV_FILE.exists():
@@ -315,10 +294,6 @@ def write_csv(rows):
 
     os.replace(temp, CSV_FILE)
 
-
-# =========================================================
-# STATE AND COOLDOWN
-# =========================================================
 
 def load_state():
     if not STATE_FILE.exists():
@@ -358,10 +333,6 @@ def in_cooldown(state, key, now_utc):
         return False
 
 
-# =========================================================
-# MARKET HOURS
-# =========================================================
-
 def is_market_open(now_ist):
     if now_ist.weekday() >= 5:
         return False
@@ -375,10 +346,6 @@ def is_market_open(now_ist):
 
     return start <= now_ist <= end
 
-
-# =========================================================
-# SIGNAL VALIDATION
-# =========================================================
 
 def validate_signal(sig):
     side = str(getattr(sig, "side", "")).upper()
@@ -406,13 +373,10 @@ def validate_signal(sig):
     return rr > 0
 
 
-# =========================================================
-# TELEGRAM
-# =========================================================
-
 def notify_telegram(message):
     try:
         result = send_telegram_message(message)
+
         if result is True:
             logger.info("Telegram delivery confirmed")
             return True
@@ -446,18 +410,10 @@ def format_signal_message(sig, now_utc):
     )
 
 
-# =========================================================
-# DIAGNOSTICS
-# =========================================================
-
 def save_diagnostics(data):
     data["updated_at_utc"] = datetime.now(UTC).isoformat()
     atomic_json_write(DIAGNOSTICS_FILE, data)
 
-
-# =========================================================
-# MAIN
-# =========================================================
 
 def main():
     now_utc = datetime.now(UTC)
@@ -484,29 +440,13 @@ def main():
             now_ist.strftime("%Y-%m-%d %H:%M:%S")
         )
 
-        watchlist = load_nifty200_watchlist()
+        watchlist, watchlist_type = load_nifty200_watchlist()
         diagnostics["stocks_in_watchlist"] = len(watchlist)
-
-        if TEST_WATCHLIST_FILE.exists():
-            try:
-                test_data = json.loads(
-                    TEST_WATCHLIST_FILE.read_text(encoding="utf-8")
-                )
-                if (
-                    test_data.get("universe_type")
-                    == "LIMITED_TEST_WATCHLIST_NOT_OFFICIAL_NIFTY200"
-                    and not load_valid_cache()
-                ):
-                    diagnostics["watchlist_type"] = "LIMITED_TEST"
-            except Exception:
-                pass
-
-        if diagnostics["watchlist_type"] == "UNKNOWN":
-            diagnostics["watchlist_type"] = "OFFICIAL_OR_CACHE"
+        diagnostics["watchlist_type"] = watchlist_type
 
         logger.info(
             "Watchlist: %d | Type: %s",
-            len(watchlist), diagnostics["watchlist_type"]
+            len(watchlist), watchlist_type
         )
 
         rows = read_csv()
