@@ -1,3 +1,4 @@
+
 name: FENIX Paper Scanner
 
 on:
@@ -22,7 +23,7 @@ concurrency:
 
 jobs:
   scanner:
-    name: FENIX NIFTY 200 Scanner
+    name: FENIX Scanner and Tests
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
@@ -46,6 +47,10 @@ jobs:
 
       - name: Check Python version
         run: python --version
+
+      - name: Run automated tests
+        run: |
+          python -m pytest -q
 
       - name: Run FENIX paper scanner
         env:
