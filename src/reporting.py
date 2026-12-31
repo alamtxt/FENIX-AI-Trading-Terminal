@@ -15,6 +15,7 @@ IST = timezone(timedelta(hours=5, minutes=30))
 UTC = timezone.utc
 
 VALID_PERIODS = ("daily", "weekly", "monthly")
+CLOSED_STATUSES = {"CLOSED", "EXITED", "COMPLETED"}
 
 
 def parse_timestamp(value):
@@ -56,7 +57,7 @@ def load_signals():
         with SIGNAL_FILE.open(
             "r",
             newline="",
-            encoding="utf-8"
+            encoding="utf-8-sig"
         ) as file:
             return list(csv.DictReader(file))
 
@@ -105,7 +106,7 @@ def calculate_trade_return(row):
         if side == "SELL":
             return (entry - exit_price) / entry * 100
 
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
     return None
@@ -129,40 +130,28 @@ def build_report(period, now=None):
     start = get_period_start(period, now)
     all_rows = load_signals()
 
-    # Signals opened during this reporting period.
-    opened = [
+    # Research signals generated during this period.
+    generated = [
         row for row in all_rows
-        if in_period(
-            row.get("timestamp_utc"),
-            start,
-            now
-        )
+        if in_period(row.get("timestamp_utc"), start, now)
     ]
 
-    # Trades closed during this reporting period,
-    # even when they were originally opened earlier.
-    closed = [
-        row for row in all_rows
-        if (
-            str(row.get("status", "")).upper() != "OPEN"
-            and row.get("exit_price")
-            and in_period(
-                row.get("closed_at_utc"),
-                start,
-                now
-            )
-        )
-    ]
-
-    open_positions = [
+    # Only explicitly recorded open positions.
+    tracked_open = [
         row for row in all_rows
         if (
             str(row.get("status", "")).upper() == "OPEN"
-            and in_period(
-                row.get("timestamp_utc"),
-                start,
-                now
-            )
+            and in_period(row.get("timestamp_utc"), start, now)
+        )
+    ]
+
+    # Only explicitly recorded closed outcomes.
+    closed = [
+        row for row in all_rows
+        if (
+            str(row.get("status", "")).upper() in CLOSED_STATUSES
+            and row.get("exit_price")
+            and in_period(row.get("closed_at_utc"), start, now)
         )
     ]
 
@@ -177,7 +166,7 @@ def build_report(period, now=None):
 
     win_rate = (
         wins / len(returns) * 100
-        if returns else 0.0
+        if returns else None
     )
 
     total_return = sum(returns)
@@ -190,38 +179,39 @@ def build_report(period, now=None):
         f"<b>To:</b> {now.strftime('%d-%m-%Y %H:%M IST')}",
         "",
         "━━━━━━━━━━━━━━━━━━",
-        "<b>SIGNAL ACTIVITY</b>",
-        f"New signals: {len(opened)}",
-        f"Open positions: {len(open_positions)}",
-        f"Positions closed: {len(closed)}",
+        "<b>RESEARCH SIGNAL ACTIVITY</b>",
+        f"New research signals: {len(generated)}",
+        f"Tracked open records: {len(tracked_open)}",
         "",
         "━━━━━━━━━━━━━━━━━━",
-        "<b>CLOSED TRADE RESULTS</b>",
-        f"Valid closed trades: {len(returns)}",
-        f"Winning outcomes: {wins}",
-        f"Losing outcomes: {losses}",
-        f"Win rate: {win_rate:.2f}%",
-        f"Sum of trade returns: {total_return:+.2f}%",
+        "<b>RECORDED OUTCOMES</b>",
+        f"Closed records: {len(closed)}",
+        f"Valid outcome calculations: {len(returns)}",
     ]
 
     if returns:
-        lines.append(
-            f"Best trade: {max(returns):+.2f}%"
-        )
-        lines.append(
-            f"Worst trade: {min(returns):+.2f}%"
-        )
+        lines.extend([
+            f"Winning outcomes: {wins}",
+            f"Losing outcomes: {losses}",
+            f"Win rate: {win_rate:.2f}%",
+            f"Sum of trade returns: {total_return:+.2f}%",
+            f"Best recorded outcome: {max(returns):+.2f}%",
+            f"Worst recorded outcome: {min(returns):+.2f}%",
+        ])
     else:
-        lines.append("No closed trade results in this period.")
+        lines.extend([
+            "Win rate: N/A",
+            "No valid closed outcomes recorded.",
+        ])
 
     lines.extend([
         "",
         "━━━━━━━━━━━━━━━━━━",
-        "<i>Returns are simple per-trade percentages, "
-        "not compounded portfolio returns.</i>",
-        "<i>Fees, slippage and position sizing are excluded.</i>",
-        "<i>Historical paper research only. "
-        "No guaranteed results or trading advice.</i>",
+        "<i>The scanner currently records paper research signals.</i>",
+        "<i>Open-position and exit tracking require recorded "
+        "OPEN/CLOSED status and exit data.</i>",
+        "<i>Returns exclude fees, slippage and position sizing.</i>",
+        "<i>Historical research only. No guaranteed results.</i>",
     ])
 
     return "\n".join(lines)
@@ -230,7 +220,6 @@ def build_report(period, now=None):
 def send_report(period, now=None):
     try:
         message = build_report(period, now)
-
         sent = send_telegram_message(message)
 
         if not sent:
