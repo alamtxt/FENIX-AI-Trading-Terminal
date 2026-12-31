@@ -1,3 +1,4 @@
+
 import csv
 import io
 import json
@@ -5,6 +6,7 @@ import logging
 import math
 import os
 import re
+import time
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -12,6 +14,7 @@ import requests
 
 from src.strategy import evaluate_multi_tf_signals
 from src.telegram_alert import send_telegram_message
+
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
@@ -29,15 +32,18 @@ TIMEFRAMES = ["5m", "20m", "1h"]
 COOLDOWN_HOURS = 2
 CACHE_MAX_AGE_DAYS = 30
 
-NIFTY200_URL = (
-    "https://www.niftyindices.com/Index_Constituent/"
-    "ind_nifty200list.csv"
-)
 NSE_HOME_URL = "https://www.nseindia.com/"
 NSE_NIFTY200_API = (
     "https://www.nseindia.com/api/equity-stockIndices"
     "?index=NIFTY%20200"
 )
+
+NIFTY_CSV_URLS = [
+    "https://www.niftyindices.com/Index_Constituent/ind_nifty200list.csv",
+    "https://www.niftyindices.com/IndexConstituent/ind_nifty200list.csv",
+    "https://niftyindices.com/Index_Constituent/ind_nifty200list.csv",
+    "https://niftyindices.com/IndexConstituent/ind_nifty200list.csv",
+]
 
 CSV_FIELDS = [
     "timestamp_utc", "symbol", "timeframe", "side",
@@ -69,8 +75,10 @@ def safe_float(value, default=None):
 
 def atomic_json_write(path, data):
     temp = path.with_suffix(path.suffix + ".tmp")
+
     with temp.open("w", encoding="utf-8") as file:
         json.dump(data, file, indent=2, ensure_ascii=False)
+
     os.replace(temp, path)
 
 
@@ -79,7 +87,8 @@ def normalize_symbol(value):
         return None
 
     symbol = str(value).strip().upper()
-    symbol = symbol.replace("\ufeff", "").replace('"', "").replace("'", "")
+    symbol = symbol.replace("\ufeff", "").replace('"', "")
+    symbol = symbol.replace("'", "")
 
     if symbol.endswith(".NS"):
         symbol = symbol[:-3]
@@ -109,7 +118,7 @@ def validate_official_symbols(symbols, source_name):
     if not 150 <= len(unique) <= 200:
         raise ValueError(
             f"{source_name}: expected 150-200 unique symbols, "
-            f"got {len(unique)}"
+            f"received {len(unique)}"
         )
 
     return unique
@@ -117,22 +126,36 @@ def validate_official_symbols(symbols, source_name):
 
 def parse_nifty_csv(content):
     if isinstance(content, bytes):
-        content = content.decode("utf-8-sig", errors="replace")
+        content = content.decode(
+            "utf-8-sig",
+            errors="replace"
+        )
 
     content = content.lstrip("\ufeff")
 
-    if not content.strip() or "<html" in content[:1500].lower():
-        raise ValueError("Empty or HTML response instead of CSV")
+    if not content.strip():
+        raise ValueError("CSV response is empty")
+
+    beginning = content[:2000].lower()
+
+    if (
+        "<html" in beginning
+        or "<!doctype html" in beginning
+        or beginning.strip().startswith("<")
+    ):
+        raise ValueError("HTML response received instead of CSV")
 
     try:
         dialect = csv.Sniffer().sniff(
-            content[:4096], delimiters=",;\t|"
+            content[:4096],
+            delimiters=",;\t|"
         )
     except csv.Error:
         dialect = csv.excel
 
     reader = csv.DictReader(
-        io.StringIO(content), dialect=dialect
+        io.StringIO(content),
+        dialect=dialect
     )
 
     if not reader.fieldnames:
@@ -146,17 +169,28 @@ def parse_nifty_csv(content):
     symbol_column = None
 
     for candidate in (
-        "symbol", "ticker", "security symbol", "tradingsymbol"
+        "symbol",
+        "ticker",
+        "security symbol",
+        "tradingsymbol"
     ):
         if candidate in headers:
             symbol_column = headers[candidate]
             break
 
     if not symbol_column:
-        raise ValueError("Symbol column not found")
+        raise ValueError(
+            f"Symbol column missing. Headers: {reader.fieldnames}"
+        )
+
+    raw_symbols = [
+        row.get(symbol_column)
+        for row in reader
+        if row.get(symbol_column)
+    ]
 
     return validate_official_symbols(
-        [row.get(symbol_column) for row in reader],
+        raw_symbols,
         "NIFTY Indices CSV"
     )
 
@@ -176,7 +210,10 @@ def parse_nse_index_payload(payload):
         if not isinstance(record, dict):
             continue
 
-        symbol = record.get("symbol") or record.get("identifier")
+        symbol = (
+            record.get("symbol")
+            or record.get("identifier")
+        )
 
         if symbol:
             raw_symbols.append(symbol)
@@ -184,23 +221,28 @@ def parse_nse_index_payload(payload):
     raw_symbols = [
         value for value in raw_symbols
         if str(value).strip().upper() not in {
-            "NIFTY 200", "NIFTY200"
+            "NIFTY 200",
+            "NIFTY200"
         }
     ]
 
     return validate_official_symbols(
-        raw_symbols, "NSE NIFTY 200 API"
+        raw_symbols,
+        "NSE NIFTY 200 API"
     )
 
 
 def save_official_cache(symbols, source):
-    atomic_json_write(NIFTY200_CACHE, {
-        "updated_at": datetime.now(UTC).isoformat(),
-        "source": source,
-        "universe_type": "OFFICIAL_NIFTY200",
-        "count": len(symbols),
-        "symbols": symbols
-    })
+    atomic_json_write(
+        NIFTY200_CACHE,
+        {
+            "updated_at": datetime.now(UTC).isoformat(),
+            "source": source,
+            "universe_type": "OFFICIAL_NIFTY200",
+            "count": len(symbols),
+            "symbols": symbols
+        }
+    )
 
 
 def load_valid_cache():
@@ -208,10 +250,17 @@ def load_valid_cache():
         return None
 
     try:
-        with NIFTY200_CACHE.open("r", encoding="utf-8") as file:
+        with NIFTY200_CACHE.open(
+            "r",
+            encoding="utf-8"
+        ) as file:
             data = json.load(file)
 
         if not isinstance(data, dict):
+            return None
+
+        if data.get("universe_type") != "OFFICIAL_NIFTY200":
+            logger.warning("Cache is not an official NIFTY 200 cache")
             return None
 
         updated = datetime.fromisoformat(data["updated_at"])
@@ -233,6 +282,10 @@ def load_valid_cache():
             "Cached NIFTY 200"
         )
 
+        if data.get("count") != len(symbols):
+            logger.warning("Cache count mismatch")
+            return None
+
         logger.info(
             "Official NIFTY cache loaded: %d stocks",
             len(symbols)
@@ -250,7 +303,10 @@ def create_session():
 
     session.headers.update({
         "User-Agent": USER_AGENT,
-        "Accept": "text/html,application/json,text/csv,*/*",
+        "Accept": (
+            "text/html,application/json,text/csv,"
+            "application/xhtml+xml,*/*"
+        ),
         "Accept-Language": "en-US,en;q=0.9",
         "Connection": "keep-alive"
     })
@@ -258,49 +314,137 @@ def create_session():
     return session
 
 
+def request_with_retry(
+    session,
+    url,
+    headers=None,
+    timeout=(10, 30),
+    attempts=3
+):
+    last_error = None
+
+    for attempt in range(1, attempts + 1):
+        try:
+            response = session.get(
+                url,
+                headers=headers or {},
+                timeout=timeout
+            )
+
+            response.raise_for_status()
+            return response
+
+        except requests.RequestException as exc:
+            last_error = exc
+
+            logger.warning(
+                "Request attempt %d/%d failed: %s | %s",
+                attempt,
+                attempts,
+                url,
+                str(exc)[:180]
+            )
+
+            if attempt < attempts:
+                time.sleep(attempt * 2)
+
+    raise RuntimeError(
+        f"Request failed after {attempts} attempts: {last_error}"
+    )
+
+
 def fetch_niftyindices_csv(session):
-    home = session.get(
-        "https://www.niftyindices.com/",
-        timeout=(10, 20)
+    failures = []
+
+    for url in NIFTY_CSV_URLS:
+        try:
+            home_url = (
+                "https://www.niftyindices.com/"
+                if "niftyindices.com" in url
+                else "https://niftyindices.com/"
+            )
+
+            try:
+                request_with_retry(
+                    session,
+                    home_url,
+                    headers={
+                        "Accept": "text/html,*/*"
+                    },
+                    timeout=(10, 20),
+                    attempts=2
+                )
+            except Exception as exc:
+                logger.warning(
+                    "NIFTY homepage bootstrap failed: %s",
+                    str(exc)[:150]
+                )
+
+            response = request_with_retry(
+                session,
+                url,
+                headers={
+                    "Referer": home_url,
+                    "Origin": home_url.rstrip("/"),
+                    "Accept": "text/csv,text/plain,*/*",
+                    "User-Agent": USER_AGENT
+                },
+                timeout=(10, 30),
+                attempts=2
+            )
+
+            symbols = parse_nifty_csv(response.content)
+
+            logger.info(
+                "Official NIFTY CSV accepted: %d stocks | %s",
+                len(symbols),
+                url
+            )
+
+            return symbols
+
+        except Exception as exc:
+            message = f"{url}: {str(exc)[:200]}"
+            failures.append(message)
+
+            logger.warning(
+                "NIFTY CSV endpoint failed: %s",
+                message
+            )
+
+    raise RuntimeError(
+        "All NIFTY CSV endpoints failed. "
+        + " | ".join(failures)
     )
-    home.raise_for_status()
-
-    response = session.get(
-        NIFTY200_URL,
-        headers={
-            "Referer": "https://www.niftyindices.com/",
-            "Accept": "text/csv,text/plain,*/*"
-        },
-        timeout=(10, 30)
-    )
-
-    response.raise_for_status()
-
-    return parse_nifty_csv(response.content)
 
 
 def fetch_nse_api(session):
-    home = session.get(
+    request_with_retry(
+        session,
         NSE_HOME_URL,
-        headers={"Accept": "text/html,*/*"},
-        timeout=(10, 20)
+        headers={
+            "Accept": "text/html,*/*"
+        },
+        timeout=(10, 20),
+        attempts=2
     )
-    home.raise_for_status()
 
-    response = session.get(
+    response = request_with_retry(
+        session,
         NSE_NIFTY200_API,
         headers={
             "Referer": NSE_HOME_URL,
             "Accept": "application/json,text/plain,*/*",
-            "X-Requested-With": "XMLHttpRequest"
+            "X-Requested-With": "XMLHttpRequest",
+            "User-Agent": USER_AGENT
         },
-        timeout=(10, 30)
+        timeout=(10, 30),
+        attempts=2
     )
 
-    response.raise_for_status()
-
     content_type = response.headers.get(
-        "Content-Type", ""
+        "Content-Type",
+        ""
     ).lower()
 
     if (
@@ -319,34 +463,42 @@ def load_nifty200_watchlist():
     try:
         symbols = fetch_niftyindices_csv(session)
 
-        save_official_cache(symbols, NIFTY200_URL)
-
-        logger.info(
-            "Official NIFTY 200 CSV loaded: %d stocks",
-            len(symbols)
+        save_official_cache(
+            symbols,
+            "NIFTY_INDICES_CSV"
         )
 
         return symbols, "OFFICIAL_NIFTY_INDICES_CSV"
 
     except Exception as exc:
-        failures.append(f"NIFTY Indices CSV: {str(exc)[:250]}")
-        logger.warning("NIFTY Indices CSV failed: %s", exc)
+        failures.append(
+            f"NIFTY Indices CSV: {str(exc)[:300]}"
+        )
+
+        logger.warning(
+            "NIFTY Indices CSV failed: %s",
+            exc
+        )
 
     try:
         symbols = fetch_nse_api(session)
 
-        save_official_cache(symbols, NSE_NIFTY200_API)
-
-        logger.info(
-            "Official NIFTY 200 NSE API loaded: %d stocks",
-            len(symbols)
+        save_official_cache(
+            symbols,
+            "NSE_NIFTY200_API"
         )
 
         return symbols, "OFFICIAL_NSE_API"
 
     except Exception as exc:
-        failures.append(f"NSE API: {str(exc)[:250]}")
-        logger.warning("NSE API failed: %s", exc)
+        failures.append(
+            f"NSE API: {str(exc)[:300]}"
+        )
+
+        logger.warning(
+            "NSE API failed: %s",
+            exc
+        )
 
     cached = load_valid_cache()
 
@@ -354,8 +506,9 @@ def load_nifty200_watchlist():
         return cached, "OFFICIAL_CACHE"
 
     raise RuntimeError(
-        "NIFTY 200 data unavailable. Both official sources failed "
-        "and no valid official cache exists. Scanner stopped safely. "
+        "NIFTY 200 data unavailable. Both official sources "
+        "failed and no valid official cache exists. "
+        "Scanner stopped safely. "
         + " | ".join(failures)
     )
 
@@ -365,7 +518,9 @@ def read_csv():
         return []
 
     with CSV_FILE.open(
-        "r", newline="", encoding="utf-8-sig"
+        "r",
+        newline="",
+        encoding="utf-8-sig"
     ) as file:
         return list(csv.DictReader(file))
 
@@ -374,9 +529,10 @@ def write_csv(rows):
     temp = CSV_FILE.with_suffix(".tmp")
 
     with temp.open(
-        "w", newline="", encoding="utf-8"
+        "w",
+        newline="",
+        encoding="utf-8"
     ) as file:
-
         writer = csv.DictWriter(
             file,
             fieldnames=CSV_FIELDS,
@@ -398,7 +554,10 @@ def load_state():
     if not STATE_FILE.exists():
         return {}
 
-    with STATE_FILE.open("r", encoding="utf-8") as file:
+    with STATE_FILE.open(
+        "r",
+        encoding="utf-8"
+    ) as file:
         data = json.load(file)
 
     if not isinstance(data, dict):
@@ -438,26 +597,45 @@ def is_market_open(now_ist):
         return False
 
     start = now_ist.replace(
-        hour=9, minute=15, second=0, microsecond=0
+        hour=9,
+        minute=15,
+        second=0,
+        microsecond=0
     )
 
     end = now_ist.replace(
-        hour=15, minute=30, second=0, microsecond=0
+        hour=15,
+        minute=30,
+        second=0,
+        microsecond=0
     )
 
     return start <= now_ist <= end
 
 
 def validate_signal(sig):
-    side = str(getattr(sig, "side", "")).upper()
+    side = str(
+        getattr(sig, "side", "")
+    ).upper()
 
     if side not in ("BUY", "SELL"):
         return False
 
-    price = safe_float(getattr(sig, "price", None))
-    stop = safe_float(getattr(sig, "stop_loss", None))
-    target = safe_float(getattr(sig, "target", None))
-    rr = safe_float(getattr(sig, "rr_ratio", None))
+    price = safe_float(
+        getattr(sig, "price", None)
+    )
+
+    stop = safe_float(
+        getattr(sig, "stop_loss", None)
+    )
+
+    target = safe_float(
+        getattr(sig, "target", None)
+    )
+
+    rr = safe_float(
+        getattr(sig, "rr_ratio", None)
+    )
 
     if not all(
         value is not None and value > 0
@@ -550,7 +728,8 @@ def main():
 
         logger.info(
             "Watchlist: %d | Type: %s",
-            len(watchlist), watchlist_type
+            len(watchlist),
+            watchlist_type
         )
 
         rows = read_csv()
@@ -558,17 +737,26 @@ def main():
 
         if not is_market_open(now_ist):
             diagnostics["status"] = "MARKET_CLOSED"
-            logger.info("Market closed. No new signals evaluated.")
+
+            logger.info(
+                "Market closed. No new signals evaluated."
+            )
+
             save_state(state)
             save_diagnostics(diagnostics)
             return
 
-        for index, symbol in enumerate(watchlist, start=1):
+        for index, symbol in enumerate(
+            watchlist,
+            start=1
+        ):
             diagnostics["stocks_scanned"] += 1
 
             logger.info(
                 "[%d/%d] Scanning %s",
-                index, len(watchlist), symbol
+                index,
+                len(watchlist),
+                symbol
             )
 
             stock_diag = {}
@@ -595,21 +783,31 @@ def main():
                     "reason": str(exc)[:300]
                 }
 
-                logger.exception("Evaluation failed: %s", symbol)
+                logger.exception(
+                    "Evaluation failed: %s",
+                    symbol
+                )
+
                 continue
 
             timeframe_results = stock_diag.get(
-                "timeframes", {}
+                "timeframes",
+                {}
             )
 
             for timeframe, result in timeframe_results.items():
-                status = result.get("status", "UNKNOWN")
+                status = result.get(
+                    "status",
+                    "UNKNOWN"
+                )
 
                 summary = diagnostics[
                     "timeframe_summary"
                 ].setdefault(timeframe, {})
 
-                summary[status] = summary.get(status, 0) + 1
+                summary[status] = (
+                    summary.get(status, 0) + 1
+                )
 
             if not signals:
                 diagnostics["empty_signal_results"] += 1
@@ -620,9 +818,12 @@ def main():
 
                 if not validate_signal(sig):
                     diagnostics["signals_rejected"] += 1
+
                     logger.warning(
-                        "Invalid signal rejected: %s", symbol
+                        "Invalid signal rejected: %s",
+                        symbol
                     )
+
                     continue
 
                 key = (
@@ -631,11 +832,18 @@ def main():
                     f"{str(sig.side).upper()}"
                 )
 
-                if in_cooldown(state, key, now_utc):
+                if in_cooldown(
+                    state,
+                    key,
+                    now_utc
+                ):
                     diagnostics["cooldown_skipped"] += 1
                     continue
 
-                message = format_signal_message(sig, now_utc)
+                message = format_signal_message(
+                    sig,
+                    now_utc
+                )
 
                 if not notify_telegram(message):
                     diagnostics["telegram_failed"] += 1
@@ -697,7 +905,9 @@ def main():
             diagnostics["evaluation_errors"]
             == diagnostics["stocks_scanned"]
         ):
-            raise RuntimeError("All stock evaluations failed")
+            raise RuntimeError(
+                "All stock evaluations failed"
+            )
 
     except Exception as exc:
         diagnostics["status"] = "FAILED"
@@ -706,7 +916,9 @@ def main():
         try:
             save_diagnostics(diagnostics)
         except Exception:
-            logger.exception("Could not save diagnostics")
+            logger.exception(
+                "Could not save diagnostics"
+            )
 
         logger.exception("FENIX scanner failed")
         raise
