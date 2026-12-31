@@ -1,17 +1,16 @@
-
 name: FENIX Paper Scanner
 
 on:
   workflow_dispatch:
 
   schedule:
-    # 09:15 to 09:55 IST
-    - cron: "15-55/5 3 * * 1-5"
+    # 09:15 to 09:25 IST
+    - cron: "45-55/5 3 * * 1-5"
 
-    # 10:00 to 15:25 IST
+    # 09:30 to 15:25 IST
     - cron: "*/5 4-9 * * 1-5"
 
-    # 15:30 IST
+    # 15:30 IST final run
     - cron: "0 10 * * 1-5"
 
 permissions:
@@ -24,7 +23,6 @@ concurrency:
 jobs:
   scanner:
     name: FENIX NIFTY 200 Scanner
-
     runs-on: ubuntu-latest
     timeout-minutes: 20
 
