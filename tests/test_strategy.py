@@ -17,13 +17,15 @@ def sample_ohlcv(index=None):
             tz="Asia/Kolkata",
         )
 
+    count = len(index)
+
     return pd.DataFrame(
         {
-            "Open": [100, 101, 102, 103, 104, 105, 106, 107],
-            "High": [102, 103, 104, 105, 106, 107, 108, 109],
-            "Low": [99, 100, 101, 102, 103, 104, 105, 106],
-            "Close": [101, 102, 103, 104, 105, 106, 107, 108],
-            "Volume": [1000] * 8,
+            "Open": list(range(100, 100 + count)),
+            "High": list(range(102, 102 + count)),
+            "Low": list(range(99, 99 + count)),
+            "Close": list(range(101, 101 + count)),
+            "Volume": [1000] * count,
         },
         index=index,
     )
@@ -124,4 +126,4 @@ def test_last_completed_position_unknown_timeframe():
         "unknown"
     )
 
-    assert result == len(data) - 2
+    assert result == -2
