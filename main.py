@@ -1,4 +1,3 @@
-
 import csv
 import io
 import json
@@ -14,7 +13,6 @@ import requests
 from src.strategy import evaluate_multi_tf_signals
 from src.telegram_alert import send_telegram_message
 
-
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 DATA_DIR.mkdir(parents=True, exist_ok=True)
@@ -22,7 +20,6 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 CSV_FILE = DATA_DIR / "signals_log.csv"
 STATE_FILE = DATA_DIR / "signal_state.json"
 NIFTY200_CACHE = DATA_DIR / "nifty200_symbols.json"
-TEST_WATCHLIST_FILE = DATA_DIR / "test_watchlist.json"
 DIAGNOSTICS_FILE = DATA_DIR / "scanner_diagnostics.json"
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -36,6 +33,11 @@ NIFTY200_URL = (
     "https://www.niftyindices.com/Index_Constituent/"
     "ind_nifty200list.csv"
 )
+NSE_HOME_URL = "https://www.nseindia.com/"
+NSE_NIFTY200_API = (
+    "https://www.nseindia.com/api/equity-stockIndices"
+    "?index=NIFTY%20200"
+)
 
 CSV_FIELDS = [
     "timestamp_utc", "symbol", "timeframe", "side",
@@ -43,6 +45,12 @@ CSV_FIELDS = [
     "rr_ratio", "reason", "status", "exit_price",
     "closed_at_utc"
 ]
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) "
+    "Chrome/131.0.0.0 Safari/537.36"
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -60,14 +68,14 @@ def safe_float(value, default=None):
 
 
 def atomic_json_write(path, data):
-    temp = path.with_suffix(".tmp")
+    temp = path.with_suffix(path.suffix + ".tmp")
     with temp.open("w", encoding="utf-8") as file:
         json.dump(data, file, indent=2, ensure_ascii=False)
     os.replace(temp, path)
 
 
 def normalize_symbol(value):
-    if not value:
+    if value is None:
         return None
 
     symbol = str(value).strip().upper()
@@ -82,10 +90,29 @@ def normalize_symbol(value):
     if not re.fullmatch(r"[A-Z0-9&_-]{1,30}", symbol):
         return None
 
-    if symbol in {"SYMBOL", "TICKER", "COMPANY", "NAME", "SECURITY"}:
+    if symbol in {
+        "SYMBOL", "TICKER", "COMPANY", "NAME", "SECURITY",
+        "NIFTY 200", "NIFTY200"
+    }:
         return None
 
     return symbol + ".NS"
+
+
+def validate_official_symbols(symbols, source_name):
+    unique = sorted({
+        normalized
+        for value in symbols
+        if (normalized := normalize_symbol(value))
+    })
+
+    if not 150 <= len(unique) <= 200:
+        raise ValueError(
+            f"{source_name}: expected 150-200 unique symbols, "
+            f"got {len(unique)}"
+        )
+
+    return unique
 
 
 def parse_nifty_csv(content):
@@ -94,7 +121,7 @@ def parse_nifty_csv(content):
 
     content = content.lstrip("\ufeff")
 
-    if not content.strip() or "<html" in content[:1000].lower():
+    if not content.strip() or "<html" in content[:1500].lower():
         raise ValueError("Empty or HTML response instead of CSV")
 
     try:
@@ -104,7 +131,9 @@ def parse_nifty_csv(content):
     except csv.Error:
         dialect = csv.excel
 
-    reader = csv.DictReader(io.StringIO(content), dialect=dialect)
+    reader = csv.DictReader(
+        io.StringIO(content), dialect=dialect
+    )
 
     if not reader.fieldnames:
         raise ValueError("CSV headers missing")
@@ -115,6 +144,7 @@ def parse_nifty_csv(content):
     }
 
     symbol_column = None
+
     for candidate in (
         "symbol", "ticker", "security symbol", "tradingsymbol"
     ):
@@ -125,16 +155,52 @@ def parse_nifty_csv(content):
     if not symbol_column:
         raise ValueError("Symbol column not found")
 
-    symbols = sorted({
-        normalized
-        for row in reader
-        if (normalized := normalize_symbol(row.get(symbol_column)))
+    return validate_official_symbols(
+        [row.get(symbol_column) for row in reader],
+        "NIFTY Indices CSV"
+    )
+
+
+def parse_nse_index_payload(payload):
+    if not isinstance(payload, dict):
+        raise ValueError("NSE response is not a JSON object")
+
+    records = payload.get("data")
+
+    if not isinstance(records, list):
+        raise ValueError("NSE response has no data list")
+
+    raw_symbols = []
+
+    for record in records:
+        if not isinstance(record, dict):
+            continue
+
+        symbol = record.get("symbol") or record.get("identifier")
+
+        if symbol:
+            raw_symbols.append(symbol)
+
+    raw_symbols = [
+        value for value in raw_symbols
+        if str(value).strip().upper() not in {
+            "NIFTY 200", "NIFTY200"
+        }
+    ]
+
+    return validate_official_symbols(
+        raw_symbols, "NSE NIFTY 200 API"
+    )
+
+
+def save_official_cache(symbols, source):
+    atomic_json_write(NIFTY200_CACHE, {
+        "updated_at": datetime.now(UTC).isoformat(),
+        "source": source,
+        "universe_type": "OFFICIAL_NIFTY200",
+        "count": len(symbols),
+        "symbols": symbols
     })
-
-    if not 150 <= len(symbols) <= 200:
-        raise ValueError(f"Unexpected NIFTY 200 count: {len(symbols)}")
-
-    return symbols
 
 
 def load_valid_cache():
@@ -145,112 +211,152 @@ def load_valid_cache():
         with NIFTY200_CACHE.open("r", encoding="utf-8") as file:
             data = json.load(file)
 
+        if not isinstance(data, dict):
+            return None
+
         updated = datetime.fromisoformat(data["updated_at"])
+
         if updated.tzinfo is None:
             updated = updated.replace(tzinfo=UTC)
 
         age = datetime.now(UTC) - updated
 
-        symbols = sorted({
-            normalized
-            for value in data.get("symbols", [])
-            if (normalized := normalize_symbol(value))
-        })
-
-        if age < timedelta(0) or age > timedelta(days=CACHE_MAX_AGE_DAYS):
+        if age < timedelta(0):
             return None
 
-        if not 150 <= len(symbols) <= 200:
+        if age > timedelta(days=CACHE_MAX_AGE_DAYS):
+            logger.warning("NIFTY 200 cache expired")
             return None
 
-        logger.info("Official NIFTY cache loaded: %d stocks", len(symbols))
+        symbols = validate_official_symbols(
+            data.get("symbols", []),
+            "Cached NIFTY 200"
+        )
+
+        logger.info(
+            "Official NIFTY cache loaded: %d stocks",
+            len(symbols)
+        )
+
         return symbols
 
     except Exception:
-        logger.exception("Official cache validation failed")
+        logger.exception("Cache validation failed")
         return None
 
 
-def load_test_watchlist():
-    if not TEST_WATCHLIST_FILE.exists():
-        return None
+def create_session():
+    session = requests.Session()
 
-    with TEST_WATCHLIST_FILE.open("r", encoding="utf-8") as file:
-        data = json.load(file)
-
-    if data.get("universe_type") != (
-        "LIMITED_TEST_WATCHLIST_NOT_OFFICIAL_NIFTY200"
-    ):
-        raise ValueError("Test watchlist type is not explicitly identified")
-
-    raw_symbols = data.get("symbols", [])
-
-    if not isinstance(raw_symbols, list):
-        raise ValueError("Test watchlist symbols must be a list")
-
-    symbols = sorted({
-        normalized
-        for value in raw_symbols
-        if (normalized := normalize_symbol(value))
+    session.headers.update({
+        "User-Agent": USER_AGENT,
+        "Accept": "text/html,application/json,text/csv,*/*",
+        "Accept-Language": "en-US,en;q=0.9",
+        "Connection": "keep-alive"
     })
 
-    if not 1 <= len(symbols) <= 100:
-        raise ValueError("Test watchlist must contain 1 to 100 valid symbols")
+    return session
 
-    if data.get("count") != len(symbols):
-        logger.warning("Test watchlist count mismatch")
 
-    logger.warning(
-        "LIMITED TEST MODE: %d symbols; NOT official NIFTY 200",
-        len(symbols)
+def fetch_niftyindices_csv(session):
+    home = session.get(
+        "https://www.niftyindices.com/",
+        timeout=(10, 20)
     )
-    return symbols
+    home.raise_for_status()
+
+    response = session.get(
+        NIFTY200_URL,
+        headers={
+            "Referer": "https://www.niftyindices.com/",
+            "Accept": "text/csv,text/plain,*/*"
+        },
+        timeout=(10, 30)
+    )
+
+    response.raise_for_status()
+
+    return parse_nifty_csv(response.content)
+
+
+def fetch_nse_api(session):
+    home = session.get(
+        NSE_HOME_URL,
+        headers={"Accept": "text/html,*/*"},
+        timeout=(10, 20)
+    )
+    home.raise_for_status()
+
+    response = session.get(
+        NSE_NIFTY200_API,
+        headers={
+            "Referer": NSE_HOME_URL,
+            "Accept": "application/json,text/plain,*/*",
+            "X-Requested-With": "XMLHttpRequest"
+        },
+        timeout=(10, 30)
+    )
+
+    response.raise_for_status()
+
+    content_type = response.headers.get(
+        "Content-Type", ""
+    ).lower()
+
+    if (
+        "json" not in content_type
+        and not response.text.lstrip().startswith("{")
+    ):
+        raise ValueError("NSE returned non-JSON response")
+
+    return parse_nse_index_payload(response.json())
 
 
 def load_nifty200_watchlist():
-    headers = {
-        "User-Agent": (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 Chrome/120 Safari/537.36"
-        ),
-        "Accept": "text/csv,text/plain,*/*",
-        "Referer": "https://www.niftyindices.com/",
-        "Origin": "https://www.niftyindices.com",
-    }
+    session = create_session()
+    failures = []
 
     try:
-        response = requests.get(
-            NIFTY200_URL,
-            headers=headers,
-            timeout=(10, 30)
+        symbols = fetch_niftyindices_csv(session)
+
+        save_official_cache(symbols, NIFTY200_URL)
+
+        logger.info(
+            "Official NIFTY 200 CSV loaded: %d stocks",
+            len(symbols)
         )
-        response.raise_for_status()
 
-        symbols = parse_nifty_csv(response.content)
+        return symbols, "OFFICIAL_NIFTY_INDICES_CSV"
 
-        atomic_json_write(NIFTY200_CACHE, {
-            "updated_at": datetime.now(UTC).isoformat(),
-            "source": NIFTY200_URL,
-            "symbols": symbols
-        })
+    except Exception as exc:
+        failures.append(f"NIFTY Indices CSV: {str(exc)[:250]}")
+        logger.warning("NIFTY Indices CSV failed: %s", exc)
 
-        logger.info("Official NIFTY 200 loaded: %d stocks", len(symbols))
-        return symbols, "OFFICIAL"
+    try:
+        symbols = fetch_nse_api(session)
 
-    except Exception:
-        logger.exception("Official NIFTY 200 download failed")
+        save_official_cache(symbols, NSE_NIFTY200_API)
+
+        logger.info(
+            "Official NIFTY 200 NSE API loaded: %d stocks",
+            len(symbols)
+        )
+
+        return symbols, "OFFICIAL_NSE_API"
+
+    except Exception as exc:
+        failures.append(f"NSE API: {str(exc)[:250]}")
+        logger.warning("NSE API failed: %s", exc)
 
     cached = load_valid_cache()
+
     if cached:
         return cached, "OFFICIAL_CACHE"
 
-    test_symbols = load_test_watchlist()
-    if test_symbols:
-        return test_symbols, "LIMITED_TEST"
-
     raise RuntimeError(
-        "No usable watchlist: official download failed, "
-        "no valid cache and no valid test watchlist."
+        "NIFTY 200 data unavailable. Both official sources failed "
+        "and no valid official cache exists. Scanner stopped safely. "
+        + " | ".join(failures)
     )
 
 
@@ -267,10 +373,16 @@ def read_csv():
 def write_csv(rows):
     temp = CSV_FILE.with_suffix(".tmp")
 
-    with temp.open("w", newline="", encoding="utf-8") as file:
+    with temp.open(
+        "w", newline="", encoding="utf-8"
+    ) as file:
+
         writer = csv.DictWriter(
-            file, fieldnames=CSV_FIELDS, extrasaction="ignore"
+            file,
+            fieldnames=CSV_FIELDS,
+            extrasaction="ignore"
         )
+
         writer.writeheader()
 
         for row in rows:
@@ -309,6 +421,7 @@ def in_cooldown(state, key, now_utc):
         last_dt = datetime.fromisoformat(
             str(last_time).replace("Z", "+00:00")
         )
+
         if last_dt.tzinfo is None:
             last_dt = last_dt.replace(tzinfo=UTC)
 
@@ -327,6 +440,7 @@ def is_market_open(now_ist):
     start = now_ist.replace(
         hour=9, minute=15, second=0, microsecond=0
     )
+
     end = now_ist.replace(
         hour=15, minute=30, second=0, microsecond=0
     )
@@ -430,6 +544,7 @@ def main():
         )
 
         watchlist, watchlist_type = load_nifty200_watchlist()
+
         diagnostics["stocks_in_watchlist"] = len(watchlist)
         diagnostics["watchlist_type"] = watchlist_type
 
@@ -464,28 +579,36 @@ def main():
                     TIMEFRAMES,
                     diagnostics=stock_diag
                 )
+
                 diagnostics["stock_details"][symbol] = stock_diag
 
             except Exception as exc:
                 diagnostics["evaluation_errors"] += 1
+
                 diagnostics["errors"].append(
                     f"{symbol}: {str(exc)[:250]}"
                 )
+
                 diagnostics["stock_details"][symbol] = {
                     "symbol": symbol,
                     "status": "ERROR",
                     "reason": str(exc)[:300]
                 }
+
                 logger.exception("Evaluation failed: %s", symbol)
                 continue
 
-            timeframe_results = stock_diag.get("timeframes", {})
+            timeframe_results = stock_diag.get(
+                "timeframes", {}
+            )
 
             for timeframe, result in timeframe_results.items():
                 status = result.get("status", "UNKNOWN")
-                summary = diagnostics["timeframe_summary"].setdefault(
-                    timeframe, {}
-                )
+
+                summary = diagnostics[
+                    "timeframe_summary"
+                ].setdefault(timeframe, {})
+
                 summary[status] = summary.get(status, 0) + 1
 
             if not signals:
@@ -497,7 +620,9 @@ def main():
 
                 if not validate_signal(sig):
                     diagnostics["signals_rejected"] += 1
-                    logger.warning("Invalid signal rejected: %s", symbol)
+                    logger.warning(
+                        "Invalid signal rejected: %s", symbol
+                    )
                     continue
 
                 key = (
