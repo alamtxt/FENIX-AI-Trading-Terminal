@@ -1,7 +1,7 @@
 {
-  "status": "MARKET_CLOSED",
-  "watchlist_type": "LIMITED_TEST",
-  "stocks_in_watchlist": 58,
+  "status": "FAILED",
+  "watchlist_type": "UNKNOWN",
+  "stocks_in_watchlist": 0,
   "stocks_scanned": 0,
   "empty_signal_results": 0,
   "evaluation_errors": 0,
@@ -12,6 +12,8 @@
   "telegram_failed": 0,
   "timeframe_summary": {},
   "stock_details": {},
-  "errors": [],
-  "updated_at_utc": "2026-12-31T17:41:48.120945+00:00"
+  "errors": [
+    "NIFTY 200 data unavailable. Both official sources failed and no valid official cache exists. Scanner stopped safely. NIFTY Indices CSV: Empty or HTML response instead of CSV | NSE API: 403 Client Error: Forbidden for url: https://www.nseindia.com/"
+  ],
+  "updated_at_utc": "2026-12-31T18:54:56.358023+00:00"
 }
