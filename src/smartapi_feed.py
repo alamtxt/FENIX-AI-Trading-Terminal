@@ -1,7 +1,9 @@
+
 import logging
 import os
+import time
 from datetime import datetime, timedelta
-from functools import lru_cache
+from threading import RLock
 from zoneinfo import ZoneInfo
 
 import pandas as pd
@@ -22,25 +24,28 @@ SCRIP_MASTER_URL = (
 INTERVAL_MAP = {
     "5m": "FIVE_MINUTE",
     "1h": "ONE_HOUR",
-    "1d": "ONE_DAY"
+    "1d": "ONE_DAY",
 }
+
+# Successful data is cached. Failed downloads are NOT cached.
+_SCRIP_MAP = None
+_SCRIP_MAP_LOCK = RLock()
+
+# A failed login is never cached as a permanent None.
+_SMART_CLIENT = None
+_SMART_CLIENT_LOCK = RLock()
 
 
 def env_value(*names):
     for name in names:
         value = os.getenv(name, "").strip()
-
         if value:
             return value
-
     return ""
 
 
 def _resolve_api_key():
-    return env_value(
-        "ANGEL_API_KEY",
-        "SMARTAPI_API_KEY"
-    )
+    return env_value("ANGEL_API_KEY", "SMARTAPI_API_KEY")
 
 
 def _resolve_client_code():
@@ -65,85 +70,19 @@ def _resolve_totp_secret():
 
 
 def has_smartapi_credentials():
-    return all([
+    return all((
         _resolve_api_key(),
         _resolve_client_code(),
         _resolve_mpin(),
-        _resolve_totp_secret()
-    ])
+        _resolve_totp_secret(),
+    ))
 
 
-@lru_cache(maxsize=1)
-def _load_nse_scrip_map():
-    try:
-        response = requests.get(
-            SCRIP_MASTER_URL,
-            timeout=30
-        )
-
-        response.raise_for_status()
-
-        records = response.json()
-
-        mapping = {}
-
-        for item in records:
-            if item.get("exch_seg") != "NSE":
-                continue
-
-            symbol = str(
-                item.get("symbol", "")
-            ).strip().upper()
-
-            token = str(
-                item.get("token", "")
-            ).strip()
-
-            if not symbol or not token:
-                continue
-
-            mapping[symbol] = token
-
-            if symbol.endswith("-EQ"):
-                mapping[symbol[:-3]] = token
-
-        logger.info(
-            "Angel One NSE token map loaded: %s entries",
-            len(mapping)
-        )
-
-        return mapping
-
-    except Exception:
-        logger.exception(
-            "Unable to download Angel One scrip master"
-        )
-
-        return {}
-
-
-def resolve_nse_token(symbol):
-    clean = (
-        str(symbol)
-        .upper()
-        .replace(".NS", "")
-        .replace("-EQ", "")
-        .strip()
-    )
-
-    mapping = _load_nse_scrip_map()
-
-    return (
-        mapping.get(clean)
-        or mapping.get(f"{clean}-EQ")
-    )
-
-
-@lru_cache(maxsize=1)
-def get_smart_client():
+def _login_smart_client():
     if not has_smartapi_credentials():
         logger.error(
-            "Angel One credentials are not configured"
+            "Angel One credentials are missing. "
+            "Check repository secrets."
         )
         return None
 
@@ -162,32 +101,154 @@ def get_smart_client():
             totp
         )
 
-        if not response or not response.get("status"):
+        if not isinstance(response, dict):
+            logger.error(
+                "Angel One login returned an invalid response."
+            )
+            return None
+
+        if not response.get("status"):
+            # Never print credentials or TOTP values.
             logger.error(
                 "Angel One login failed: %s",
-                response
+                response.get("message", "Unknown login error")
             )
             return None
 
         logger.info(
-            "Angel One SmartAPI session authenticated"
+            "Angel One SmartAPI login successful."
         )
-
         return client
 
     except Exception:
         logger.exception(
-            "Angel One authentication error"
+            "Angel One authentication failed."
         )
         return None
 
 
+def get_smart_client():
+    global _SMART_CLIENT
+
+    with _SMART_CLIENT_LOCK:
+        if _SMART_CLIENT is not None:
+            return _SMART_CLIENT
+
+        _SMART_CLIENT = _login_smart_client()
+        return _SMART_CLIENT
+
+
 def clear_smartapi_session():
-    get_smart_client.cache_clear()
+    global _SMART_CLIENT
+
+    with _SMART_CLIENT_LOCK:
+        _SMART_CLIENT = None
+
+    logger.warning(
+        "Angel One session cache cleared."
+    )
+
+
+def _load_nse_scrip_map():
+    global _SCRIP_MAP
+
+    with _SCRIP_MAP_LOCK:
+        if _SCRIP_MAP:
+            return _SCRIP_MAP
+
+        for attempt in range(1, 4):
+            try:
+                response = requests.get(
+                    SCRIP_MASTER_URL,
+                    timeout=(10, 30),
+                    headers={
+                        "User-Agent": "Mozilla/5.0"
+                    }
+                )
+                response.raise_for_status()
+
+                records = response.json()
+
+                if not isinstance(records, list):
+                    raise ValueError(
+                        "Invalid scrip master response format"
+                    )
+
+                mapping = {}
+
+                for item in records:
+                    if not isinstance(item, dict):
+                        continue
+
+                    if item.get("exch_seg") != "NSE":
+                        continue
+
+                    symbol = str(
+                        item.get("symbol", "")
+                    ).strip().upper()
+
+                    token = str(
+                        item.get("token", "")
+                    ).strip()
+
+                    if not symbol or not token:
+                        continue
+
+                    mapping[symbol] = token
+
+                    if symbol.endswith("-EQ"):
+                        mapping[symbol[:-3]] = token
+
+                if not mapping:
+                    raise ValueError(
+                        "Scrip master contained no NSE tokens"
+                    )
+
+                _SCRIP_MAP = mapping
+
+                logger.info(
+                    "Angel One NSE token map loaded: %s entries",
+                    len(mapping)
+                )
+
+                return _SCRIP_MAP
+
+            except Exception:
+                logger.exception(
+                    "Scrip master download failed "
+                    "(attempt %s/3).",
+                    attempt
+                )
+
+                if attempt < 3:
+                    time.sleep(attempt * 2)
+
+        # Do not cache failure. A later call can retry.
+        return {}
+
+
+def resolve_nse_token(symbol):
+    clean = (
+        str(symbol)
+        .upper()
+        .replace(".NS", "")
+        .replace("-EQ", "")
+        .strip()
+    )
+
+    if not clean:
+        return None
+
+    mapping = _load_nse_scrip_map()
+
+    return (
+        mapping.get(clean)
+        or mapping.get(f"{clean}-EQ")
+    )
 
 
 def _candles_to_df(candles):
-    if not candles:
+    if not isinstance(candles, (list, tuple)) or not candles:
         return pd.DataFrame()
 
     rows = []
@@ -200,19 +261,63 @@ def _candles_to_df(candles):
             continue
 
         try:
+            timestamp = pd.to_datetime(
+                candle[0],
+                errors="raise"
+            )
+
+            open_price = float(candle[1])
+            high_price = float(candle[2])
+            low_price = float(candle[3])
+            close_price = float(candle[4])
+            volume = float(candle[5])
+
+            values = (
+                open_price,
+                high_price,
+                low_price,
+                close_price,
+                volume,
+            )
+
+            if not all(pd.notna(v) for v in values):
+                continue
+
+            if min(
+                open_price,
+                high_price,
+                low_price,
+                close_price
+            ) <= 0:
+                continue
+
+            if volume < 0:
+                continue
+
+            if high_price < max(
+                open_price,
+                low_price,
+                close_price
+            ):
+                continue
+
+            if low_price > min(
+                open_price,
+                high_price,
+                close_price
+            ):
+                continue
+
             rows.append({
-                "Datetime": pd.to_datetime(
-                    candle[0],
-                    errors="raise"
-                ),
-                "Open": float(candle[1]),
-                "High": float(candle[2]),
-                "Low": float(candle[3]),
-                "Close": float(candle[4]),
-                "Volume": float(candle[5])
+                "Datetime": timestamp,
+                "Open": open_price,
+                "High": high_price,
+                "Low": low_price,
+                "Close": close_price,
+                "Volume": volume,
             })
 
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
 
     if not rows:
@@ -226,7 +331,6 @@ def _candles_to_df(candles):
     )
 
     df = df.sort_values("Datetime")
-
     df = df.set_index("Datetime")
 
     return df[
@@ -240,25 +344,31 @@ def _resample_20m(df):
 
     data = df.copy()
 
-    if data.index.tz is None:
-        data.index = data.index.tz_localize(IST)
-    else:
-        data.index = data.index.tz_convert(IST)
+    try:
+        if data.index.tz is None:
+            data.index = data.index.tz_localize(IST)
+        else:
+            data.index = data.index.tz_convert(IST)
+    except Exception:
+        logger.exception(
+            "Unable to normalize candle timestamps to IST."
+        )
+        return pd.DataFrame()
 
-    # NSE session begins at 09:15 IST.
-    # Four 5-minute candles form one 20-minute candle.
-    result = data.resample(
-        "20min",
-        origin="start_day",
-        offset="15min",
-        label="left",
-        closed="left"
-    ).agg({
+    rule_args = {
+        "rule": "20min",
+        "origin": "start_day",
+        "offset": "15min",
+        "label": "left",
+        "closed": "left",
+    }
+
+    result = data.resample(**rule_args).agg({
         "Open": "first",
         "High": "max",
         "Low": "min",
         "Close": "last",
-        "Volume": "sum"
+        "Volume": "sum",
     })
 
     counts = data["Close"].resample(
@@ -269,11 +379,36 @@ def _resample_20m(df):
         closed="left"
     ).count()
 
-    # Reject incomplete intervals rather than creating
-    # misleading 20-minute candles.
+    # Keep only complete four-candle 20-minute intervals.
     result = result[counts == 4]
 
     return result.dropna()
+
+
+def _is_auth_error(message):
+    value = str(message or "").lower()
+
+    keywords = (
+        "token",
+        "session",
+        "unauthorized",
+        "unauthorised",
+        "jwt",
+        "login",
+        "authentication",
+        "expired",
+    )
+
+    return any(word in value for word in keywords)
+
+
+def _request_candles(client, params):
+    try:
+        response = client.getCandleData(params)
+        return response, None
+
+    except Exception as exc:
+        return None, str(exc)
 
 
 def fetch_smartapi_ohlcv(
@@ -305,16 +440,23 @@ def fetch_smartapi_ohlcv(
         )
         return None
 
-    client = get_smart_client()
+    try:
+        lookback_days = int(lookback_days)
+    except (TypeError, ValueError):
+        logger.error("Invalid lookback_days value.")
+        return None
 
-    if client is None:
+    if lookback_days < 1 or lookback_days > 365:
+        logger.error(
+            "lookback_days must be between 1 and 365."
+        )
         return None
 
     token = resolve_nse_token(symbol)
 
     if not token:
         logger.warning(
-            "Angel One token not found: %s",
+            "Angel One NSE token not found: %s",
             symbol
         )
         return None
@@ -331,9 +473,8 @@ def fetch_smartapi_ohlcv(
         return None
 
     now = datetime.now(IST)
-
     start = now - timedelta(
-        days=max(int(lookback_days), 2)
+        days=max(lookback_days, 2)
     )
 
     params = {
@@ -341,24 +482,67 @@ def fetch_smartapi_ohlcv(
         "symboltoken": token,
         "interval": smart_interval,
         "fromdate": start.strftime("%Y-%m-%d %H:%M"),
-        "todate": now.strftime("%Y-%m-%d %H:%M")
+        "todate": now.strftime("%Y-%m-%d %H:%M"),
     }
 
-    try:
-        response = client.getCandleData(params)
+    # First request, with one re-login attempt only if
+    # the API reports an authentication/session problem.
+    for attempt in range(2):
+        client = get_smart_client()
 
-        if not response:
+        if client is None:
+            return None
+
+        response, exception_message = _request_candles(
+            client,
+            params
+        )
+
+        if exception_message:
+            if attempt == 0 and _is_auth_error(
+                exception_message
+            ):
+                logger.warning(
+                    "Possible expired SmartAPI session. "
+                    "Trying one fresh login."
+                )
+                clear_smartapi_session()
+                continue
+
+            logger.error(
+                "Angel One candle request error for %s %s: %s",
+                symbol,
+                interval,
+                exception_message
+            )
+            return None
+
+        if not isinstance(response, dict):
             logger.warning(
-                "Empty Angel One response: %s",
+                "Invalid Angel One candle response for %s.",
                 symbol
             )
             return None
 
         if not response.get("status"):
+            message = response.get(
+                "message",
+                "Unknown candle API error"
+            )
+
+            if attempt == 0 and _is_auth_error(message):
+                logger.warning(
+                    "Angel One session rejected. "
+                    "Trying one fresh login."
+                )
+                clear_smartapi_session()
+                continue
+
             logger.warning(
-                "Angel One candle request failed for %s: %s",
+                "Angel One candle request failed for %s %s: %s",
                 symbol,
-                response.get("message")
+                interval,
+                message
             )
             return None
 
@@ -367,24 +551,35 @@ def fetch_smartapi_ohlcv(
         )
 
         if df.empty:
+            logger.warning(
+                "No valid Angel One candles for %s %s.",
+                symbol,
+                interval
+            )
             return None
 
         if interval == "20m":
             df = _resample_20m(df)
 
         if df.empty:
+            logger.warning(
+                "No complete candles after processing %s %s.",
+                symbol,
+                interval
+            )
             return None
 
         df = df[
             ~df.index.duplicated(keep="last")
         ].sort_index()
 
+        logger.info(
+            "Angel One data received: %s %s, %s candles.",
+            symbol,
+            interval,
+            len(df)
+        )
+
         return df
 
-    except Exception:
-        logger.exception(
-            "Angel One candle fetch failed: %s %s",
-            symbol,
-            interval
-        )
-        return None
+    return None
