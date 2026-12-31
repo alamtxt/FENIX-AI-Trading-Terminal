@@ -69,7 +69,7 @@ def test_closed_trade_counted_by_close_date(monkeypatch):
             "side": "BUY",
             "price": "100",
             "exit_price": "110",
-            "status": "TARGET HIT"
+            "status": "CLOSED"
         }
     ]
 
@@ -83,7 +83,7 @@ def test_closed_trade_counted_by_close_date(monkeypatch):
 
     report = reporting.build_report("daily", now)
 
-    assert "Positions closed: 1" in report
+    assert "Closed records: 1" in report
     assert "Winning outcomes: 1" in report
     assert "Win rate: 100.00%" in report
 
@@ -99,8 +99,8 @@ def test_empty_report(monkeypatch):
 
     report = reporting.build_report("daily", now)
 
-    assert "Positions closed: 0" in report
-    assert "No closed trade results" in report
+    assert "Closed records: 0" in report
+    assert "No valid closed outcomes recorded." in report
 
 
 def test_invalid_period():
